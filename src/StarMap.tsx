@@ -37,9 +37,9 @@ const isPortrait = () => window.innerHeight > window.innerWidth * 1.05
 const isTouch = () => window.matchMedia('(pointer: coarse)').matches
 const DEPTH_KEY = 'beiershuo:depth'
 
-/** The 2D/3D choice is a per-browser convenience; storage can be missing or blocked, so every access is guarded. */
+/** The 2D/3D choice is a per-browser convenience (3D by default); storage can be missing or blocked, so every access is guarded. */
 function readDepth() {
-  try { return window.localStorage.getItem(DEPTH_KEY) === '1' } catch { return false }
+  try { return window.localStorage.getItem(DEPTH_KEY) !== '0' } catch { return true }
 }
 function saveDepth(deep: boolean) {
   try { window.localStorage.setItem(DEPTH_KEY, deep ? '1' : '0') } catch { /* nothing to keep it in */ }
