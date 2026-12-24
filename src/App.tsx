@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowUpRight, BookOpen, Captions, Check, Ear, Headphones, Heart, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
+  ArrowUpRight, BookOpen, Captions, Check, Ear, Headphones, Heart, History, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
 } from 'lucide-react'
 import {
   ENTITY_LABELS, dayLabel, entityPath, episodeLabel, indexPath, loadAtlas, momentSource, parseRoute, shortTitle, timeLabel,
@@ -25,6 +25,7 @@ import { ApplePodcastsIcon, XiaoyuzhouIcon } from './platforms'
 import type { ShareSubject } from './shareCard'
 import type { Thread, Travel } from './scene/GalaxyScene'
 import { getEpisodeLyrics, getLoadedBundle, loadTranscriptBundle, type LyricCue, type TranscriptBundle } from './transcripts'
+import { getRecentEpisodeIds, getResumeTime, useListeningMemory, type EpisodeProgress } from './history'
 
 type Panel = 'search' | null
 type Partner = { id: string; shared: number }
@@ -164,6 +165,7 @@ export function App() {
   const reducedMotion = useReducedMotion()
   const segments = useMemo(() => segmentsOf(atlas?.moments ?? []), [atlas])
   const player = usePlayer(segments.next)
+  const memory = useListeningMemory()
   // Site music sits low under an episode, and goes silent under episodes with their own music bed.
   const music = useAmbient(player.playing ? (player.cue?.episode.musicBed ? 'mute' : 'low') : 'none')
 
@@ -462,14 +464,17 @@ export function App() {
   const index = route && 'index' in route ? route.index : null
   const lyricsEpisode = lyricsEpisodeId ? episodes.get(lyricsEpisodeId) ?? null : null
   const openLyrics = (episode?: Episode, autoPlay = false, startSec?: number) => {
-    const target = episode ?? player.cue?.episode ?? timeline[0]
+    const recentId = getRecentEpisodeIds(memory, 1)[0]
+    const fallbackEp = (recentId && episodes.get(recentId)) || timeline[0]
+    const target = episode ?? player.cue?.episode ?? fallbackEp
     if (!target) return
+    const resumeSec = startSec !== undefined ? startSec : (player.cue?.episode.id === target.id ? undefined : getResumeTime(memory, target.id))
     setPanel(null)
-    setLyricsInitialTime(startSec ?? null)
+    setLyricsInitialTime(resumeSec && resumeSec > 0 ? resumeSec : (startSec ?? null))
     setLyricsEpisodeId(target.id)
     track('lyrics_player_opened', { episode: episodeLabel(target), title: shortTitle(target) })
     if (autoPlay && (startSec !== undefined || player.cue?.episode.id !== target.id)) {
-      listen(cueFor(target, startSec ?? 0, shortTitle(target), true))
+      listen(cueFor(target, resumeSec ?? 0, shortTitle(target), true))
     }
   }
   const playing = player.cue?.momentId ? moments.get(player.cue.momentId) : undefined
@@ -497,9 +502,11 @@ export function App() {
     const episode = episodes.get(episodeId)!
     card = <EpisodeCard episode={episode} stars={galaxy.episodeStars.get(episodeId) ?? []} topics={topics} entities={entities}
       chapters={atlas.moments.filter(item => item.episodeId === episodeId).sort((a, b) => a.startSec - b.startSec)}
+      progress={memory.progress[episodeId]}
       onStar={selectStar} onEntity={openEntity} onClose={() => setEpisodeId('')} onShare={shareEpisode}
       onPlay={(startSec, title) => listen(cueFor(episode, startSec, title))}
       onPlayAll={() => listen(cueFor(episode, 0, shortTitle(episode), true))}
+      onResume={sec => openLyrics(episode, true, sec)}
       onLyrics={() => openLyrics(episode, false)} />
   }
 
@@ -618,43 +625,67 @@ export function App() {
       {shared && <ShareDialog {...shared} episodes={episodes} moments={moments} onClose={closeShare} />}
       <Brand show={atlas.show} />
       <MusicPlayer music={music} />
-      {!entity && !index && !player.cue && !card && !panel && !lyricsEpisode && !shared && timeline[0] && dismissedPromo !== timeline[0].id && (
-        <LatestEpisodePopup
-          episode={timeline[0]}
-          tint={topics.find(item => item.id === entities.get(galaxy.episodeStars.get(timeline[0].id)?.[0] ?? '')?.topic)?.color ?? '#9fb0ff'}
-          onListen={() => {
-            track('latest_popup_played', { episode: episodeLabel(timeline[0]), title: shortTitle(timeline[0]) })
-            openLyrics(timeline[0], true, 0)
-          }}
-          onExplore={() => {
-            track('latest_popup_opened', { episode: episodeLabel(timeline[0]), title: shortTitle(timeline[0]) })
-            selectEpisode(timeline[0].id)
-          }}
-          onDismiss={() => {
-            setDismissedPromo(timeline[0].id)
-            try { window.sessionStorage.setItem('beiershuo.promo.dismissed', timeline[0].id) } catch { /* private mode */ }
-          }}
-        />
-      )}
+      {(() => {
+        if (entity || index || player.cue || card || panel || lyricsEpisode || shared || !timeline[0]) return null
+        // Prefer an unfinished recently-listened episode ("继续收听"), otherwise promote the newest episode.
+        const latestEp = timeline[0]
+        const recentIds = getRecentEpisodeIds(memory, 5)
+        const resumeEp = recentIds.map(id => episodes.get(id)).find(ep => ep && getResumeTime(memory, ep.id) > 0) ?? null
+        const featured = resumeEp ?? latestEp
+        const resumeSec = resumeEp ? getResumeTime(memory, resumeEp.id) : 0
+        const dismissKey = resumeEp ? `resume:${resumeEp.id}` : latestEp.id
+        if (dismissedPromo === dismissKey) return null
+        const tint = topics.find(item => item.id === entities.get(galaxy.episodeStars.get(featured.id)?.[0] ?? '')?.topic)?.color ?? '#9fb0ff'
+        return (
+          <LatestEpisodePopup
+            episode={featured}
+            latestEpisode={resumeEp && resumeEp.id !== latestEp.id ? latestEp : null}
+            resumeSec={resumeSec}
+            progress={memory.progress[featured.id]}
+            tint={tint}
+            onListen={() => {
+              track(resumeSec ? 'resume_popup_played' : 'latest_popup_played', { episode: episodeLabel(featured), title: shortTitle(featured) })
+              openLyrics(featured, true, resumeSec)
+            }}
+            onOpenLatest={resumeEp && resumeEp.id !== latestEp.id ? () => {
+              track('latest_popup_played', { episode: episodeLabel(latestEp), title: shortTitle(latestEp) })
+              openLyrics(latestEp, true, 0)
+            } : undefined}
+            onExplore={() => {
+              track('latest_popup_opened', { episode: episodeLabel(featured), title: shortTitle(featured) })
+              selectEpisode(featured.id)
+            }}
+            onDismiss={() => {
+              setDismissedPromo(dismissKey)
+              try { window.sessionStorage.setItem('beiershuo.promo.dismissed', dismissKey) } catch { /* private mode */ }
+            }}
+          />
+        )
+      })()}
       {!entity && !index && playerBar}
     </main>
   )
 }
 
-/** Quiet bottom-right nudge promoting the newest episode so first-time visitors can jump straight into listening. */
-function LatestEpisodePopup({ episode, tint, onListen, onExplore, onDismiss }: {
-  episode: Episode; tint: string; onListen: () => void; onExplore: () => void; onDismiss: () => void
+/** Quiet bottom-right nudge: resumes the listener's in-progress episode, or invites them into the newest release. */
+function LatestEpisodePopup({ episode, latestEpisode, resumeSec, progress, tint, onListen, onOpenLatest, onExplore, onDismiss }: {
+  episode: Episode; latestEpisode: Episode | null; resumeSec: number; progress?: EpisodeProgress
+  tint: string; onListen: () => void; onOpenLatest?: () => void; onExplore: () => void; onDismiss: () => void
 }) {
+  const isResume = resumeSec > 0
+  const ratio = progress && progress.duration > 0 ? Math.min(1, progress.position / progress.duration) : 0
   return (
     <aside
       className="latest-popup"
-      aria-label="最新一期推荐"
+      aria-label={isResume ? '继续收听' : '最新一期推荐'}
       style={{ '--promo-tint': tint } as React.CSSProperties}
     >
       <div className="latest-popup-head">
         <span className="latest-popup-kicker">
-          <i aria-hidden="true" />
-          最新更新 · {episodeLabel(episode)} · {dayLabel(episode.publishedAt)}
+          {isResume ? <History size={12} aria-hidden="true" /> : <i aria-hidden="true" />}
+          {isResume
+            ? `上次听到 · ${episodeLabel(episode)} · ${timeLabel(resumeSec)}`
+            : `最新更新 · ${episodeLabel(episode)} · ${dayLabel(episode.publishedAt)}`}
         </span>
         <button className="icon-button latest-popup-close" type="button" onClick={onDismiss} aria-label="收起推荐">
           <X size={14} aria-hidden="true" />
@@ -667,16 +698,29 @@ function LatestEpisodePopup({ episode, tint, onListen, onExplore, onDismiss }: {
         </span>
         <span className="latest-popup-text">
           <strong>{shortTitle(episode)}</strong>
-          <small>{Math.round(episode.durationSec / 60)} 分钟 · 同步逐字稿</small>
+          <small>
+            {isResume
+              ? `已听 ${Math.round(ratio * 100)}% · 共 ${Math.round(episode.durationSec / 60)} 分钟`
+              : `${Math.round(episode.durationSec / 60)} 分钟 · 同步逐字稿`}
+          </small>
         </span>
       </button>
+      {isResume && (
+        <span className="latest-popup-bar" aria-hidden="true"><span style={{ width: `${Math.round(ratio * 100)}%` }} /></span>
+      )}
       <div className="latest-popup-actions">
         <button className="latest-popup-cta" type="button" onClick={onListen}>
-          <Play size={12} fill="currentColor" aria-hidden="true" /> 立即收听
+          <Play size={12} fill="currentColor" aria-hidden="true" /> {isResume ? '继续收听' : '立即收听'}
         </button>
-        <button className="latest-popup-link" type="button" onClick={onExplore}>
-          看星图脉络
-        </button>
+        {latestEpisode && onOpenLatest ? (
+          <button className="latest-popup-link" type="button" onClick={onOpenLatest}>
+            最新 {episodeLabel(latestEpisode)}
+          </button>
+        ) : (
+          <button className="latest-popup-link" type="button" onClick={onExplore}>
+            看星图脉络
+          </button>
+        )}
       </div>
     </aside>
   )
@@ -740,10 +784,10 @@ function MomentCard({ moment, episode, onPlay, onClose, onShare }: {
  * One episode, opened from the rail: the sub-topics it lights on the map (in the order it comes to them), the people
  * and books it mentions, and its chapters, each ready to play.
  */
-function EpisodeCard({ episode, stars, chapters, topics, entities, onStar, onEntity, onPlay, onPlayAll, onLyrics, onClose, onShare }: {
-  episode: Episode; stars: string[]; chapters: Moment[]; topics: Topic[]; entities: Map<string, Entity>
+function EpisodeCard({ episode, stars, chapters, progress, topics, entities, onStar, onEntity, onPlay, onPlayAll, onResume, onLyrics, onClose, onShare }: {
+  episode: Episode; stars: string[]; chapters: Moment[]; progress?: EpisodeProgress; topics: Topic[]; entities: Map<string, Entity>
   onStar: (id: string) => void; onEntity: (entity: Entity) => void; onPlay: (startSec: number, title: string) => void
-  onPlayAll: () => void; onLyrics: () => void; onClose: () => void; onShare: (episode: Episode, trigger: HTMLButtonElement) => void
+  onPlayAll: () => void; onResume: (sec: number) => void; onLyrics: () => void; onClose: () => void; onShare: (episode: Episode, trigger: HTMLButtonElement) => void
 }) {
   const colorOf = (id: string | undefined) => topics.find(item => item.id === id)?.color
   const tint = colorOf(entities.get(stars[0])?.topic) ?? '#9fb0ff'
@@ -751,16 +795,23 @@ function EpisodeCard({ episode, stars, chapters, topics, entities, onStar, onEnt
   const named = [...entities.values()]
     .filter(item => item.kind !== 'concept' && item.mentions.some(point => point.episodeId === episode.id))
     .sort((a, b) => order[a.kind] - order[b.kind])
+  const canResume = Boolean(progress && !progress.completed && progress.position >= 8)
   return (
     <article className="card card--star card--episode">
       <button className="icon-button card-close" type="button" aria-label="关闭" onClick={onClose}><X size={15} aria-hidden="true" /></button>
       <p className="star-card-topic">
         <span style={{ background: tint, color: tint }} aria-hidden="true" />
-        {episodeLabel(episode)} · {dayLabel(episode.publishedAt)} · {Math.round(episode.durationSec / 60)} 分钟
+        {episodeLabel(episode)} · {dayLabel(episode.publishedAt)} · {Math.round(episode.durationSec / 60)} 分钟{progress?.completed ? ' · 已听完' : ''}
       </p>
       <h2 className="star-card-name">{shortTitle(episode)}</h2>
       <div className="episode-card-actions">
-        <button className="card-play" type="button" onClick={onPlayAll}><Play size={13} aria-hidden="true" /> 从头听</button>
+        {canResume ? (
+          <button className="card-play" type="button" onClick={() => onResume(progress!.position)}>
+            <Play size={13} aria-hidden="true" /> 继续听 · {timeLabel(progress!.position)}
+          </button>
+        ) : (
+          <button className="card-play" type="button" onClick={onPlayAll}><Play size={13} aria-hidden="true" /> 从头听</button>
+        )}
         <button className="star-card-share" type="button" onClick={onLyrics}>
           <Captions size={13} aria-hidden="true" /> 逐字稿
         </button>

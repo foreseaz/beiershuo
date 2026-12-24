@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { episodeLabel, type Episode, type Moment } from './domain'
+import { getMemory, recordEpisodeProgress, updateUserPrefs } from './history'
 
 /** What to play: an episode from startSec, stopping at endSec (one segment) or running on to the end (null). */
 export type Cue = { episode: Episode; startSec: number; endSec: number | null; title: string; momentId?: string }
@@ -54,12 +55,12 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   const [finished, setFinishedState] = useState(false)
   const [position, setPosition] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [rate, setRateState] = useState(1)
+  const [rate, setRateState] = useState(() => getMemory().prefs.rate || 1)
   const [error, setError] = useState('')
   // The audio events read these, so they never wait for a render.
   const cueRef = useRef<Cue | null>(null)
   const finishedRef = useRef(false)
-  const rateRef = useRef(1)
+  const rateRef = useRef(getMemory().prefs.rate || 1)
   const nextRef = useRef(nextOf)
   nextRef.current = nextOf
   const playRef = useRef<(cue: Cue) => void>(() => {})
@@ -109,8 +110,15 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
       audio.volume = Math.min(1, Math.max(0, remaining / FADE))
       fading = requestAnimationFrame(watchEnd)
     }
+    const saveNow = (force = false) => {
+      const current = cueRef.current
+      if (!current) return
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : current.episode.durationSec
+      recordEpisodeProgress(current.episode.id, audio.currentTime, dur, force)
+    }
     const onTime = () => {
       setPosition(audio.currentTime)
+      saveNow(false)
       const end = cueRef.current?.endSec
       if (end != null && !fading && !audio.paused && end - audio.currentTime < FADE + 0.4) watchEnd()
     }
@@ -126,6 +134,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
         setFinishedState(false)
       }
       setPosition(audio.currentTime)
+      saveNow(true)
       syncSession()
     }
     const onPlay = () => {
@@ -139,11 +148,13 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     const onPause = () => {
       setPlaying(false)
       setLoading(false)
+      saveNow(true)
       syncSession()
     }
     const onEnded = () => {
       finishedRef.current = true
       setFinishedState(true)
+      saveNow(true)
     }
     const onLoaded = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration)
@@ -287,6 +298,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   const setRate = useCallback((nextRate: number) => {
     rateRef.current = nextRate
     setRateState(nextRate)
+    updateUserPrefs({ rate: nextRate })
     if (audioRef.current) audioRef.current.playbackRate = nextRate
   }, [])
 

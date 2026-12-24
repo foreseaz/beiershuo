@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
-  ArrowUpRight, Captions, ChevronDown, ChevronLeft, ChevronRight, Compass, Film, Image as ImageIcon,
-  ListMusic, Pause, Play, RotateCcw, RotateCw, Scissors, Search, Share2, Sparkles, X,
+  ArrowUpRight, Bookmark, Captions, Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Film, History, Image as ImageIcon,
+  ListMusic, Pause, Play, RotateCcw, RotateCw, Scissors, Search, Share2, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { dayLabel, episodeLabel, shortTitle, timeLabel, type Entity, type Episode, type Topic } from './domain'
 import { useDialog, useDialogExit } from './dialog'
+import {
+  addQuoteBookmark, getRecentEpisodeIds, getResumeTime, removeQuoteBookmark, useListeningMemory,
+} from './history'
 import { XiaoyuzhouIcon } from './platforms'
 import type { usePlayer } from './player'
 import { QuoteVideoDialog } from './QuoteVideoDialog'
@@ -65,6 +68,14 @@ export function LyricsPlayer({
   const [clipAnchor, setClipAnchor] = useState<number | null>(null)
   const [clipRange, setClipRange] = useState<[number, number] | null>(null)
   const [videoOpen, setVideoOpen] = useState(false)
+  const [pickerTab, setPickerTab] = useState<'all' | 'recent' | 'bookmarks'>('all')
+  const [bookmarkSaved, setBookmarkSaved] = useState(false)
+
+  const memory = useListeningMemory()
+  const recentEpisodes = useMemo(
+    () => getRecentEpisodeIds(memory, 12).map(id => episodesById.get(id)).filter((ep): ep is Episode => Boolean(ep)),
+    [episodesById, memory],
+  )
 
   const isThisEpisodePlaying = player.cue?.episode.id === episode.id
   const livePosition = isThisEpisodePlaying ? player.position : (initialTime ?? 0)
@@ -274,6 +285,18 @@ export function LyricsPlayer({
     return found
   }, [episode.chapters, selectedCues])
 
+  const triggerBookmark = () => {
+    if (!selectedCues.length) return
+    addQuoteBookmark({
+      episodeId: episode.id,
+      startSec: selectedCues[0].startSec,
+      endSec: selectedCues[selectedCues.length - 1].endSec,
+      text: selectedCues.map(c => c.text).join(''),
+    })
+    setBookmarkSaved(true)
+    window.setTimeout(() => setBookmarkSaved(false), 1600)
+  }
+
   const triggerQuoteCard = (button: HTMLButtonElement) => {
     if (!selectedCues.length) return
     const text = selectedCues.map(c => c.text).join('')
@@ -470,51 +493,113 @@ export function LyricsPlayer({
           </button>
         </div>
 
-        {/* Desktop episode picker popover */}
+        {/* Desktop episode picker popover with All / Recent History / Saved Bookmarks */}
         {pickerOpen && (
-          <div className="lp-picker" role="dialog" aria-label="选择单集">
-            <div className="lp-picker-head">
-              <Search size={14} aria-hidden="true" />
-              <input
-                type="search"
-                value={episodeFilter}
-                onChange={e => setEpisodeFilter(e.target.value)}
-                placeholder={`搜索全部 ${episodes.length} 期节目…`}
-                autoFocus
-              />
-              {episodeFilter && (
-                <button type="button" className="icon-button" aria-label="清空" onClick={() => setEpisodeFilter('')}>
-                  <X size={14} aria-hidden="true" />
-                </button>
-              )}
+          <div className="lp-picker" role="dialog" aria-label="选择单集与收听记录">
+            <div className="lp-picker-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected={pickerTab === 'all'}
+                className={pickerTab === 'all' ? 'is-active' : ''} onClick={() => setPickerTab('all')}>
+                全部 ({episodes.length})
+              </button>
+              <button type="button" role="tab" aria-selected={pickerTab === 'recent'}
+                className={pickerTab === 'recent' ? 'is-active' : ''} onClick={() => setPickerTab('recent')}>
+                <History size={12} aria-hidden="true" /> 最近 ({recentEpisodes.length})
+              </button>
+              <button type="button" role="tab" aria-selected={pickerTab === 'bookmarks'}
+                className={pickerTab === 'bookmarks' ? 'is-active' : ''} onClick={() => setPickerTab('bookmarks')}>
+                <Bookmark size={12} aria-hidden="true" /> 收藏 ({memory.bookmarks.length})
+              </button>
             </div>
-            <div className="lp-picker-list">
-              {filteredEpisodes.map(ep => {
-                const selected = ep.id === episode.id
-                const playingNow = player.cue?.episode.id === ep.id && player.playing
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    className={`lp-picker-item${selected ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      setPickerOpen(false)
-                      setEpisodeFilter('')
-                      onSelectEpisode(ep)
-                      onPlayAt(ep, 0, shortTitle(ep))
-                    }}
-                  >
-                    <span className="lp-picker-num">
-                      {playingNow ? <span className="lp-eq" aria-hidden="true"><i /><i /><i /></span> : episodeLabel(ep)}
-                    </span>
-                    <span className="lp-picker-meta">
-                      <strong>{shortTitle(ep)}</strong>
-                      <small>{dayLabel(ep.publishedAt)} · {Math.round(ep.durationSec / 60)} 分钟{ep.officialTopic ? ` · ${ep.officialTopic}` : ''}</small>
-                    </span>
+
+            {pickerTab === 'all' && (
+              <div className="lp-picker-head">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={episodeFilter}
+                  onChange={e => setEpisodeFilter(e.target.value)}
+                  placeholder={`搜索全部 ${episodes.length} 期节目…`}
+                  autoFocus
+                />
+                {episodeFilter && (
+                  <button type="button" className="icon-button" aria-label="清空" onClick={() => setEpisodeFilter('')}>
+                    <X size={14} aria-hidden="true" />
                   </button>
-                )
-              })}
-              {!filteredEpisodes.length && <p className="lp-empty">没有找到匹配的节目</p>}
+                )}
+              </div>
+            )}
+
+            <div className="lp-picker-list">
+              {pickerTab === 'bookmarks' ? (
+                memory.bookmarks.length > 0 ? memory.bookmarks.map(bm => {
+                  const ep = episodesById.get(bm.episodeId)
+                  if (!ep) return null
+                  return (
+                    <div key={bm.id} className="lp-bm-row">
+                      <button
+                        type="button"
+                        className="lp-bm-main"
+                        onClick={() => {
+                          setPickerOpen(false)
+                          onSelectEpisode(ep)
+                          onPlayAt(ep, bm.startSec, shortTitle(ep))
+                        }}
+                      >
+                        <span className="lp-bm-meta">{episodeLabel(ep)} · {timeLabel(bm.startSec)} · {shortTitle(ep)}</span>
+                        <span className="lp-bm-quote">“{bm.text}”</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button lp-bm-del"
+                        aria-label="删除收藏"
+                        onClick={() => removeQuoteBookmark(bm.id)}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  )
+                }) : <p className="lp-empty">还没有收藏金句，点顶部「摘录分享」可以保存喜欢的句子</p>
+              ) : (
+                (pickerTab === 'recent' ? recentEpisodes : filteredEpisodes).map(ep => {
+                  const selected = ep.id === episode.id
+                  const playingNow = player.cue?.episode.id === ep.id && player.playing
+                  const prog = memory.progress[ep.id]
+                  const resume = getResumeTime(memory, ep.id)
+                  const pct = prog && prog.duration > 0 ? Math.min(100, Math.round((prog.position / prog.duration) * 100)) : 0
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      className={`lp-picker-item${selected ? ' is-selected' : ''}`}
+                      onClick={() => {
+                        setPickerOpen(false)
+                        setEpisodeFilter('')
+                        onSelectEpisode(ep)
+                        onPlayAt(ep, resume, shortTitle(ep))
+                      }}
+                    >
+                      <span className="lp-picker-num">
+                        {playingNow ? <span className="lp-eq" aria-hidden="true"><i /><i /><i /></span> : episodeLabel(ep)}
+                      </span>
+                      <span className="lp-picker-meta">
+                        <strong>{shortTitle(ep)}</strong>
+                        <small>
+                          {prog?.completed
+                            ? '已听完'
+                            : resume > 0
+                              ? `上次听到 ${timeLabel(resume)} (${pct}%)`
+                              : `${dayLabel(ep.publishedAt)} · ${Math.round(ep.durationSec / 60)} 分钟`}
+                        </small>
+                        {pct > 0 && !prog?.completed && (
+                          <span className="lp-picker-prog" aria-hidden="true"><span style={{ width: `${pct}%` }} /></span>
+                        )}
+                      </span>
+                    </button>
+                  )
+                })
+              )}
+              {pickerTab === 'recent' && !recentEpisodes.length && <p className="lp-empty">还没有本地收听记录</p>}
+              {pickerTab === 'all' && !filteredEpisodes.length && <p className="lp-empty">没有找到匹配的节目</p>}
             </div>
           </div>
         )}
@@ -810,6 +895,14 @@ export function LyricsPlayer({
                       <button
                         type="button"
                         className="lp-clip-btn"
+                        onClick={triggerBookmark}
+                      >
+                        {bookmarkSaved ? <Check size={14} aria-hidden="true" /> : <Bookmark size={14} aria-hidden="true" />}
+                        {bookmarkSaved ? '已收藏' : '收藏'}
+                      </button>
+                      <button
+                        type="button"
+                        className="lp-clip-btn"
                         onClick={event => triggerQuoteCard(event.currentTarget)}
                       >
                         <ImageIcon size={14} aria-hidden="true" /> 金句卡片
@@ -962,12 +1055,14 @@ export function LyricsPlayer({
         </footer>
       </div>
 
-      {videoOpen && selectedCues.length > 0 && (
+      {videoOpen && clipRange && selectedCues.length > 0 && (
         <QuoteVideoDialog
           episode={episode}
-          cues={selectedCues}
+          allCues={cues}
+          range={clipRange}
           tint={activeTint}
           chapterTitle={selectedChapterTitle}
+          onChangeRange={setClipRange}
           onClose={() => setVideoOpen(false)}
         />
       )}

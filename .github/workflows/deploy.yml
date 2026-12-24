@@ -81,7 +81,9 @@ jobs:
           CHANGED: ${{ steps.check.outputs.changed }}
         run: |
           deployed=$(curl -fsS --retry 2 "$SITE/version.txt" | head -c 40 || true)
-          if [ "$ONLY_IF_CHANGED" != true ] || [ "$CHANGED" = true ] || [ "$deployed" != "$GITHUB_SHA" ]; then
+          live_cap=$(curl -fsS --retry 2 "$SITE/data/v1/captions.bin" | sha256sum | cut -d' ' -f1 || true)
+          local_cap=$(sha256sum public/data/v1/captions.bin 2>/dev/null | cut -d' ' -f1 || true)
+          if [ "$ONLY_IF_CHANGED" != true ] || [ "$CHANGED" = true ] || [ "$deployed" != "$GITHUB_SHA" ] || [ -n "$local_cap" -a "$local_cap" != "$live_cap" ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           else
             echo "deploy=false" >> "$GITHUB_OUTPUT"

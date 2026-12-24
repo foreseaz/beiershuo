@@ -397,6 +397,13 @@ def run(store, content_dir: Path, output: Path, atlas_path: Path):
         tmp.flush()
         os.replace(tmp.name, output)
 
+    meta_path = output.with_name("captions-meta.json")
+    meta_bytes = json.dumps({"episodes": sorted(episode_lines.keys())}, separators=(",", ":")).encode("utf-8")
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
+        tmp.write(meta_bytes)
+        tmp.flush()
+        os.replace(tmp.name, meta_path)
+
     total_lines = sum(len(v) for v in episode_lines.values())
     total_mentions = sum(len(v) for v in body_mentions.values())
     total_echoes = sum(len(v) for v in echoes.values())

@@ -41,11 +41,17 @@ async function latestEpisodes(): Promise<Episode[]> {
     .map(row => ({ id: row.episodeGuid!, title: (row.trackName ?? '').trim() }))
 }
 
+async function liveAssetText(env: Env, path: string): Promise<string> {
+  const response = await env.ASSETS.fetch(new Request(`https://assets.local${path}`))
+  if (!response.ok) return ''
+  return response.text()
+}
+
 /** The atlas this version of the site serves, as text: searching it for ids keeps well inside the CPU limit. */
 async function liveAtlas(env: Env) {
-  const response = await env.ASSETS.fetch(new Request('https://assets.local/data/v1/atlas.json'))
-  if (!response.ok) throw new Error(`The site's atlas answered ${response.status}`)
-  return response.text()
+  const text = await liveAssetText(env, '/data/v1/atlas.json')
+  if (!text) throw new Error("The site's atlas is missing")
+  return text
 }
 
 function github(env: Env, path: string, init: RequestInit = {}) {
@@ -67,24 +73,33 @@ function github(env: Env, path: string, init: RequestInit = {}) {
 const names = (episodes: Episode[]) => episodes.map(episode => episode.title.split(/[.。]/)[0] || episode.id).join('、')
 
 async function checkForEpisodes(env: Env) {
-  const [latest, atlas] = await Promise.all([latestEpisodes(), liveAtlas(env)])
-  const missing = latest.filter(episode => !atlas.includes(`"${episode.id}"`))
+  const [latest, atlas, captionsMeta] = await Promise.all([
+    latestEpisodes(),
+    liveAtlas(env),
+    liveAssetText(env, '/data/v1/captions-meta.json'),
+  ])
+  const missingAtlas = latest.filter(episode => !atlas.includes(`"${episode.id}"`))
+  const missingCaptions = captionsMeta ? latest.filter(episode => !captionsMeta.includes(`"${episode.id}"`)) : []
+  const pending = missingAtlas.length ? missingAtlas : missingCaptions
+  const reason = missingAtlas.length ? 'missing from atlas' : 'waiting for transcript'
 
   if (!env.GITHUB_TOKEN) {
-    if (missing.length) throw new Error(`${names(missing)} is not on the site, and there is no GITHUB_TOKEN to start a deploy`)
+    if (pending.length) throw new Error(`${names(pending)} is ${reason}, and there is no GITHUB_TOKEN to start a deploy`)
     console.warn('Up to date, but there is no GITHUB_TOKEN: the next new episode will not be published')
     return
   }
 
   // Read the last run the timer started on every check, new episode or not: it also proves the token still works.
   const runs = (await (await github(env, `/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=1`)).json()) as { workflow_runs: Run[] }
-  if (!missing.length) {
-    console.log(`Up to date with Apple's newest ${latest.length} episodes`)
+  if (!pending.length) {
+    console.log(`Up to date with Apple's newest ${latest.length} episodes (atlas + transcripts)`)
     return
   }
   const last = runs.workflow_runs[0]
-  if (last && (last.status !== 'completed' || Date.now() - Date.parse(last.created_at) < PATIENCE_MS)) {
-    console.log(`${names(missing)} is not on the site yet; waiting on ${last.html_url} (${last.status}${last.conclusion ? `, ${last.conclusion}` : ''})`)
+  // Wait shorter (45m) when polling for a newly transcribed episode, longer (2h) if an atlas deploy failed.
+  const patience = missingAtlas.length ? PATIENCE_MS : 45 * 60 * 1000
+  if (last && (last.status !== 'completed' || Date.now() - Date.parse(last.created_at) < patience)) {
+    console.log(`${names(pending)} (${reason}); waiting on ${last.html_url} (${last.status}${last.conclusion ? `, ${last.conclusion}` : ''})`)
     return
   }
   await github(env, `/actions/workflows/${WORKFLOW}/dispatches`, {
@@ -92,7 +107,7 @@ async function checkForEpisodes(env: Env) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ref: 'main', inputs: { only_if_changed: 'true' } }),
   })
-  console.log(`Started a deploy for ${names(missing)}`)
+  console.log(`Started a deploy for ${names(pending)} (${reason})`)
 }
 
 export default {

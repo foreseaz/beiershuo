@@ -1,22 +1,41 @@
 /**
- * Pure-frontend audiogram / starry lyric video generator.
+ * Pure-frontend audiogram / lyric video studio engine with 6 art-directed themes:
+ * - burgundy: velvet wine backdrop, dot grid, tilted show-cover card & depth-of-field blurred lyrics
+ * - nebula:   midnight starfield & breathing topic-colored nebula clouds with synced serif lyrics
+ * - forest:   botanical deep pine backdrop, dot grid, tilted show-cover card & sage-cream typography
+ * - paper:    warm archival book-page paper with ink typography & vermilion seal
+ * - cinema:   letterbox 2.35:1 film frame with ambient bokeh, timecode & spotlight center subtitles
+ * - vinyl:    slowly spinning vinyl record with show-cover center label & voice-reactive halo
  *
- * Slices the exact audio clip directly from Xiaoyuzhou's CORS-enabled audio CDN, computes per-frame
- * voice amplitude for a living starlight waveform, draws drifting nebula & synced Songti serif lyrics
- * onto a Canvas, and encodes an MP4 offline via WebCodecs + mp4-muxer (with MediaRecorder fallback).
+ * Slices the exact audio clip from Xiaoyuzhou's CORS-enabled CDN and encodes MP4 offline via
+ * WebCodecs + mp4-muxer (with MediaRecorder fallback).
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { episodeLabel, shortTitle, timeLabel, type Episode } from './domain'
 import type { LyricCue } from './transcripts'
 
-export type VideoAspect = '3:4' | '9:16'
+export type VideoAspect = '3:4' | '9:16' | '1:1'
+export type VideoStyle = 'burgundy' | 'nebula' | 'forest' | 'paper' | 'cinema' | 'vinyl'
+export type VideoFont = 'mixed' | 'serif' | 'sans'
+
+export const VIDEO_STYLES: { id: VideoStyle; label: string; desc: string; swatch: [string, string, string] }[] = [
+  { id: 'burgundy', label: '酒红封面', desc: '倾斜封面 · 景深字幕', swatch: ['#4a121c', '#2a080f', '#f6e7d8'] },
+  { id: 'nebula', label: '星云歌词', desc: '夜空星尘 · 星云呼吸', swatch: ['#11163a', '#080b1f', '#a7baff'] },
+  { id: 'forest', label: '松林封面', desc: '静谧松绿 · 景深字幕', swatch: ['#112d26', '#081814', '#d9e8dc'] },
+  { id: 'paper', label: '纸页书摘', desc: '米白书页 · 朱红印章', swatch: ['#f5efe4', '#e8decb', '#b44838'] },
+  { id: 'cinema', label: '电影字幕', desc: '宽银幕黑边 · 柔光焦外', swatch: ['#0b0c12', '#030408', '#e8c48d'] },
+  { id: 'vinyl', label: '黑胶唱片', desc: '旋转唱片 · 暖金光晕', swatch: ['#1d1620', '#120d14', '#e0be8a'] },
+]
 
 export type QuoteVideoSpec = {
   episode: Episode
   cues: LyricCue[]
   tint: string
   aspect: VideoAspect
+  style: VideoStyle
+  font: VideoFont
+  showWave: boolean
   chapterTitle?: string
 }
 
@@ -28,7 +47,7 @@ export type VideoResult = {
 }
 
 const SERIF = '"Beier Serif", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif'
-const SANS = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+const SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
 const FPS = 30
 const MAX_CLIP_SEC = 60
 
@@ -47,7 +66,17 @@ function loadCover(): Promise<HTMLImageElement | null> {
 }
 
 export function videoDimensions(aspect: VideoAspect): { width: number; height: number } {
-  return aspect === '3:4' ? { width: 720, height: 960 } : { width: 720, height: 1280 }
+  if (aspect === '3:4') return { width: 720, height: 960 }
+  if (aspect === '1:1') return { width: 720, height: 720 }
+  return { width: 720, height: 1280 }
+}
+
+function lyricFontFamily(font: VideoFont): string {
+  return font === 'serif' ? SERIF : SANS
+}
+
+function titleFontFamily(font: VideoFont): string {
+  return font === 'sans' ? SANS : SERIF
 }
 
 function seeded(seed: number) {
@@ -87,6 +116,24 @@ function makeStars(seedId: string) {
   }))
 }
 
+function makeGrain(width: number, height: number, light: boolean): HTMLCanvasElement {
+  const tile = document.createElement('canvas')
+  tile.width = Math.min(240, width)
+  tile.height = Math.min(240, height)
+  const g = tile.getContext('2d')!
+  const img = g.createImageData(tile.width, tile.height)
+  const rand = seeded(light ? 9187 : 4099)
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = light ? (rand() > 0.5 ? 120 : 190) : (rand() > 0.5 ? 255 : 0)
+    img.data[i] = v
+    img.data[i + 1] = v
+    img.data[i + 2] = v
+    img.data[i + 3] = Math.floor(rand() * (light ? 12 : 14))
+  }
+  g.putImageData(img, 0, 0)
+  return tile
+}
+
 export type PreparedScene = {
   width: number
   height: number
@@ -94,11 +141,17 @@ export type PreparedScene = {
   durationSec: number
   cues: LyricCue[]
   tint: string
+  style: VideoStyle
+  font: VideoFont
+  showWave: boolean
   episode: Episode
   chapterTitle?: string
   cover: HTMLImageElement | null
   stars: ReturnType<typeof makeStars>
   wrapped: string[][]
+  fontSize: number
+  lyricsLayer: HTMLCanvasElement
+  grainTile: HTMLCanvasElement | null
 }
 
 export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedScene> {
@@ -112,10 +165,28 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
   const rawEnd = spec.cues[spec.cues.length - 1].endSec + 0.45
   const durationSec = Math.max(2, Math.min(MAX_CLIP_SEC, rawEnd - rawStart))
 
+  const compact = spec.aspect === '1:1'
+  const tall = spec.aspect === '9:16'
+  const fontSize = spec.style === 'cinema'
+    ? (tall ? 38 : compact ? 32 : 35)
+    : spec.style === 'vinyl'
+      ? (tall ? 32 : compact ? 26 : 29)
+      : spec.style === 'burgundy' || spec.style === 'forest'
+        ? (tall ? 36 : compact ? 28 : 32)
+        : (tall ? 36 : compact ? 29 : 33)
+
+  const maxTextW = spec.style === 'paper' ? width - 148 : width - 116
   const probe = document.createElement('canvas').getContext('2d')!
-  const fontSize = spec.aspect === '9:16' ? 36 : 34
-  probe.font = `600 ${fontSize}px ${SERIF}`
-  const wrapped = spec.cues.map(cue => wrapLine(probe, cue.text, width - 128, 4))
+  probe.font = `600 ${fontSize}px ${lyricFontFamily(spec.font)}`
+  const wrapped = spec.cues.map(cue => wrapLine(probe, cue.text, maxTextW, 4))
+
+  const lyricsLayer = document.createElement('canvas')
+  lyricsLayer.width = width
+  lyricsLayer.height = height
+
+  const grainTile = spec.style === 'paper' || spec.style === 'cinema'
+    ? makeGrain(width, height, spec.style === 'paper')
+    : null
 
   return {
     width,
@@ -124,26 +195,335 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
     durationSec,
     cues: spec.cues,
     tint: spec.tint,
+    style: spec.style,
+    font: spec.font,
+    showWave: spec.showWave,
     episode: spec.episode,
     chapterTitle: spec.chapterTitle,
     cover,
     stars: makeStars(spec.episode.id),
     wrapped,
+    fontSize,
+    lyricsLayer,
+    grainTile,
   }
 }
 
-/** Paint a single video frame at local clip time `elapsed` (0 .. scene.durationSec) with voice amplitude `level` (0..1). */
-export function drawQuoteVideoFrame(
+function activeIndexAt(cues: LyricCue[], absSec: number): number {
+  let activeIdx = 0
+  for (let i = 0; i < cues.length; i += 1) {
+    if (absSec >= cues[i].startSec - 0.1) activeIdx = i
+  }
+  return activeIdx
+}
+
+/**
+ * Draw smoothly scrolling karaoke lyrics onto an isolated offscreen canvas and alpha-mask its top
+ * and bottom edges with `destination-in`, so lines dissolve cleanly into ANY background without seams.
+ */
+function paintScrollingLyrics(
+  targetCtx: CanvasRenderingContext2D,
+  scene: PreparedScene,
+  absSec: number,
+  opts: {
+    stageTop: number
+    stageBottom: number
+    x: number
+    align?: CanvasTextAlign
+    focusRatio?: number
+    blurDistant?: boolean
+    activeColor: string
+    pastColor: string
+    futureColor: string
+    farColor?: string
+    activeShadow?: string
+    activeBarColor?: string
+  },
+) {
+  const { width: W, height: H, cues, wrapped, fontSize, font, lyricsLayer } = scene
+  const { stageTop, stageBottom, x, align = 'left', focusRatio = 0.46, blurDistant = false } = opts
+  const stageH = Math.max(40, stageBottom - stageTop)
+  const stageMid = stageTop + stageH * focusRatio
+  const lineH = Math.round(fontSize * 1.56)
+  const blockGap = Math.round(fontSize * 0.78)
+  const family = lyricFontFamily(font)
+
+  const activeIdx = activeIndexAt(cues, absSec)
+  const blockHeights = wrapped.map(lines => lines.length * lineH + blockGap)
+  const blockCenters: number[] = []
+  let accY = 0
+  for (let i = 0; i < blockHeights.length; i += 1) {
+    blockCenters.push(accY + (blockHeights[i] - blockGap) / 2)
+    accY += blockHeights[i]
+  }
+
+  let focusY = blockCenters[activeIdx] ?? 0
+  if (activeIdx + 1 < cues.length) {
+    const nextStart = cues[activeIdx + 1].startSec
+    const lead = 0.36
+    if (absSec > nextStart - lead) {
+      const t = Math.min(1, Math.max(0, (absSec - (nextStart - lead)) / lead))
+      const ease = t * t * (3 - 2 * t)
+      focusY = blockCenters[activeIdx] + (blockCenters[activeIdx + 1] - blockCenters[activeIdx]) * ease
+    }
+  }
+
+  const lctx = lyricsLayer.getContext('2d')!
+  lctx.clearRect(0, 0, W, H)
+  lctx.textBaseline = 'alphabetic'
+  lctx.textAlign = align
+
+  let cursorY = stageMid - focusY
+  for (let i = 0; i < cues.length; i += 1) {
+    const lines = wrapped[i]
+    const blockH = lines.length * lineH
+    if (cursorY + blockH >= stageTop - 48 && cursorY <= stageBottom + 48) {
+      const distIdx = Math.abs(i - activeIdx)
+      const isActive = i === activeIdx
+      const isPast = i < activeIdx
+      const scale = isActive ? 1 : distIdx === 1 ? 0.92 : 0.88
+      const drawSize = Math.round(fontSize * scale)
+      const drawLineH = Math.round(drawSize * 1.56)
+
+      lctx.save()
+      lctx.font = `${isActive ? 700 : 500} ${drawSize}px ${family}`
+      lctx.fillStyle = isActive
+        ? opts.activeColor
+        : distIdx >= 2 && opts.farColor
+          ? opts.farColor
+          : isPast
+            ? opts.pastColor
+            : opts.futureColor
+      if (isActive && opts.activeShadow) {
+        lctx.shadowColor = opts.activeShadow
+        lctx.shadowBlur = 22
+      }
+      if (blurDistant && distIdx >= 2 && 'filter' in lctx) {
+        lctx.filter = distIdx === 2 ? 'blur(2.2px)' : 'blur(4px)'
+      }
+      if (isActive && opts.activeBarColor && align === 'left') {
+        lctx.save()
+        lctx.shadowBlur = 0
+        lctx.fillStyle = opts.activeBarColor
+        lctx.beginPath()
+        lctx.roundRect(x - 20, cursorY + 8, 4, blockH - 12, 2)
+        lctx.fill()
+        lctx.restore()
+      }
+      lines.forEach((line, lIdx) => {
+        lctx.fillText(line, x, cursorY + drawSize + lIdx * drawLineH)
+      })
+      lctx.restore()
+    }
+    cursorY += blockHeights[i]
+  }
+
+  // Seamless alpha feather at top and bottom of the lyrics stage
+  lctx.save()
+  lctx.globalCompositeOperation = 'destination-in'
+  const mask = lctx.createLinearGradient(0, stageTop, 0, stageBottom)
+  const topFeather = focusRatio < 0.35 ? 0.06 : Math.min(0.22, 84 / stageH)
+  const botFeather = Math.min(0.26, 108 / stageH)
+  mask.addColorStop(0, 'rgba(0,0,0,0)')
+  mask.addColorStop(topFeather, 'rgba(0,0,0,1)')
+  mask.addColorStop(1 - botFeather, 'rgba(0,0,0,1)')
+  mask.addColorStop(1, 'rgba(0,0,0,0)')
+  lctx.fillStyle = mask
+  lctx.fillRect(0, stageTop, W, stageH)
+  lctx.restore()
+
+  targetCtx.drawImage(lyricsLayer, 0, 0)
+}
+
+function drawWaveform(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  waveY: number,
+  elapsed: number,
+  level: number,
+  progress: number,
+  activeColor: string,
+  idleColor: string,
+  bars = 28,
+) {
+  const barGap = 8
+  const barW = 4
+  const totalWaveW = bars * barW + (bars - 1) * barGap
+  const waveX = (W - totalWaveW) / 2
+  for (let i = 0; i < bars; i += 1) {
+    const centerWeight = 1 - Math.abs((i / (bars - 1)) * 2 - 1) * 0.72
+    const ripple = 0.45 + 0.55 * Math.abs(Math.sin(elapsed * 5.2 + i * 0.55))
+    const h = Math.max(4, (4 + level * 36 * ripple) * centerWeight)
+    ctx.fillStyle = i / bars <= progress ? activeColor : idleColor
+    ctx.beginPath()
+    ctx.roundRect(waveX + i * (barW + barGap), waveY - h / 2, barW, h, 2)
+    ctx.fill()
+  }
+}
+
+function drawCoverCircle(ctx: CanvasRenderingContext2D, cover: HTMLImageElement | null, x: number, y: number, size: number, ringColor: string) {
+  if (!cover) return
+  ctx.save()
+  ctx.beginPath()
+  ctx.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2)
+  ctx.clip()
+  ctx.drawImage(cover, x, y, size, size)
+  ctx.restore()
+  ctx.strokeStyle = ringColor
+  ctx.lineWidth = 1.5
+  ctx.beginPath()
+  ctx.arc(x + size / 2, y + size / 2, size / 2 + 1, 0, Math.PI * 2)
+  ctx.stroke()
+}
+
+/**
+ * Tilted podcast-cover editorial style (inspired by Xiaohongshu / Xiaoyuzhou video cards):
+ * rich monochrome velvet backdrop, subtle dot-grid pattern behind a gently tilted rounded cover card,
+ * serif episode title, crisp live timecode, and depth-of-field blurred scrolling lyrics below.
+ */
+function drawEditorialCover(
   ctx: CanvasRenderingContext2D,
   scene: PreparedScene,
   elapsed: number,
-  level = 0.25,
+  level: number,
+  palette: { bgTop: string; bgMid: string; bgBot: string; dot: string; accent: string; title: string; active: string; muted: string; far: string },
 ) {
-  const { width: W, height: H, tint, cues, wrapped, startSec, durationSec } = scene
+  const { width: W, height: H, startSec, durationSec } = scene
+  const absSec = startSec + elapsed
+  const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
+  const pad = 54
+  const compact = H <= 760
+  const tall = H > 1050
+
+  // 1. Rich velvet gradient backdrop
+  const bg = ctx.createLinearGradient(0, 0, 0, H)
+  bg.addColorStop(0, palette.bgTop)
+  bg.addColorStop(0.5, palette.bgMid)
+  bg.addColorStop(1, palette.bgBot)
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+
+  // Subtle ambient glow behind the cover card
+  const coverSize = tall ? 404 : compact ? 210 : 300
+  const coverCx = compact ? pad + coverSize / 2 + 6 : W * 0.46
+  const coverCy = tall ? 290 : compact ? 156 : 216
+  const aura = ctx.createRadialGradient(coverCx, coverCy, coverSize * 0.2, coverCx, coverCy, coverSize * (1.1 + level * 0.14))
+  aura.addColorStop(0, `${palette.accent}24`)
+  aura.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = aura
+  ctx.fillRect(0, 0, W, H * 0.65)
+
+  // 2. Subtle architectural dot grid in the upper region
+  ctx.fillStyle = palette.dot
+  const dotStep = 28
+  const dotLimitY = compact ? 290 : coverCy + coverSize * 0.56
+  for (let y = 24; y < dotLimitY; y += dotStep) {
+    for (let x = 24; x < W - 20; x += dotStep) {
+      ctx.beginPath()
+      ctx.arc(x, y, 2, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+
+  // 3. Tilted podcast cover card with soft elevation & subtle breathing sway
+  const tilt = -0.058 + Math.sin(elapsed * 0.45) * 0.008
+  ctx.save()
+  ctx.translate(coverCx, coverCy)
+  ctx.rotate(tilt)
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.46)'
+  ctx.shadowBlur = 42
+  ctx.shadowOffsetY = 18
+  const r = 22
+  ctx.beginPath()
+  ctx.roundRect(-coverSize / 2, -coverSize / 2, coverSize, coverSize, r)
+  ctx.fillStyle = palette.bgBot
+  ctx.fill()
+  ctx.shadowColor = 'transparent'
+  ctx.clip()
+  if (scene.cover) {
+    ctx.drawImage(scene.cover, -coverSize / 2, -coverSize / 2, coverSize, coverSize)
+  }
+  // Soft inner vignette + subtle border sheen
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)'
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.roundRect(-coverSize / 2 + 1, -coverSize / 2 + 1, coverSize - 2, coverSize - 2, r)
+  ctx.stroke()
+  ctx.restore()
+
+  // 4. Episode title + live running timecode
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const titleFont = titleFontFamily(scene.font)
+  let timeY: number
+  if (compact) {
+    const tx = pad + coverSize + 36
+    const tw = W - tx - pad
+    ctx.font = `600 26px ${titleFont}`
+    ctx.fillStyle = palette.title
+    const epTitleLines = wrapLine(ctx, `${shortTitle(scene.episode)}`, tw, 3)
+    epTitleLines.forEach((line, idx) => ctx.fillText(line, tx, 114 + idx * 38))
+    ctx.font = `400 18px ${SERIF}`
+    ctx.fillStyle = palette.muted
+    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, 114 + epTitleLines.length * 38 + 8)
+    timeY = 296
+  } else {
+    const titleY = coverCy + coverSize * 0.5 + (tall ? 78 : 54)
+    ctx.font = `600 ${tall ? 30 : 26}px ${titleFont}`
+    ctx.fillStyle = palette.title
+    const fullTitle = `${shortTitle(scene.episode)} ｜ ${episodeLabel(scene.episode)}`
+    const titleLines = wrapLine(ctx, fullTitle, W - pad * 2, 2)
+    titleLines.forEach((line, idx) => ctx.fillText(line, pad, titleY + idx * (tall ? 44 : 38)))
+    timeY = titleY + titleLines.length * (tall ? 44 : 38) + (tall ? 32 : 20)
+  }
+
+  // Live timecode `47:18 / 59:49`
+  const curText = timeLabel(absSec)
+  const totalText = ` / ${timeLabel(scene.episode.durationSec)}`
+  ctx.font = `600 20px ${SANS}`
+  ctx.fillStyle = palette.title
+  ctx.fillText(curText, pad, timeY)
+  const curW = ctx.measureText(curText).width
+  ctx.font = `400 19px ${SANS}`
+  ctx.fillStyle = palette.muted
+  ctx.fillText(totalText, pad + curW, timeY)
+
+  // 5. Scrolling lyrics with depth-of-field blur on distant upcoming lines!
+  const stageTop = timeY + 18
+  const stageBottom = H - (scene.showWave ? 124 : 76)
+  paintScrollingLyrics(ctx, scene, absSec, {
+    stageTop,
+    stageBottom,
+    x: pad,
+    focusRatio: 0.24,
+    blurDistant: true,
+    activeColor: palette.active,
+    pastColor: palette.muted,
+    futureColor: palette.muted,
+    farColor: palette.far,
+  })
+
+  // Optional delicate waveform + footer watermark
+  if (scene.showWave) {
+    drawWaveform(ctx, W, H - 82, elapsed, level, progress, palette.accent, `${palette.accent}33`, 26)
+  }
+  ctx.fillStyle = `${palette.accent}24`
+  ctx.fillRect(pad, H - 42, W - pad * 2, 2)
+  ctx.fillStyle = palette.accent
+  ctx.fillRect(pad, H - 42, (W - pad * 2) * progress, 2)
+
+  ctx.font = `400 13.5px ${SANS}`
+  ctx.fillStyle = palette.muted
+  ctx.textAlign = 'right'
+  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W - pad, H - 18)
+  ctx.textAlign = 'left'
+}
+
+function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+  const { width: W, height: H, tint, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
 
-  // 1. Night sky gradient
   const sky = ctx.createLinearGradient(0, 0, 0, H)
   sky.addColorStop(0, '#080b1f')
   sky.addColorStop(0.52, '#101536')
@@ -151,12 +531,11 @@ export function drawQuoteVideoFrame(
   ctx.fillStyle = sky
   ctx.fillRect(0, 0, W, H)
 
-  // 2. Breathing nebula glows tinted with the episode's primary topic color
   const breath = 1 + Math.sin(elapsed * 0.9) * 0.06 + level * 0.14
   const gx1 = W * (0.76 + Math.sin(elapsed * 0.25) * 0.05)
   const gy1 = H * (0.2 + Math.cos(elapsed * 0.22) * 0.04)
-  const g1 = ctx.createRadialGradient(gx1, gy1, 0, gx1, gy1, W * 0.68 * breath)
-  g1.addColorStop(0, `${tint}44`)
+  const g1 = ctx.createRadialGradient(gx1, gy1, 0, gx1, gy1, W * 0.7 * breath)
+  g1.addColorStop(0, `${tint}46`)
   g1.addColorStop(0.5, `${tint}16`)
   g1.addColorStop(1, `${tint}00`)
   ctx.fillStyle = g1
@@ -164,14 +543,13 @@ export function drawQuoteVideoFrame(
 
   const gx2 = W * (0.22 + Math.cos(elapsed * 0.2) * 0.05)
   const gy2 = H * (0.74 + Math.sin(elapsed * 0.18) * 0.04)
-  const g2 = ctx.createRadialGradient(gx2, gy2, 0, gx2, gy2, W * 0.62 * breath)
-  g2.addColorStop(0, `${tint}2a`)
+  const g2 = ctx.createRadialGradient(gx2, gy2, 0, gx2, gy2, W * 0.64 * breath)
+  g2.addColorStop(0, `${tint}2c`)
   g2.addColorStop(0.55, 'rgba(74, 90, 166, 0.14)')
   g2.addColorStop(1, 'rgba(74, 90, 166, 0)')
   ctx.fillStyle = g2
   ctx.fillRect(0, 0, W, H)
 
-  // 3. Drifting twinkling starfield
   for (const star of scene.stars) {
     const sx = ((star.x + elapsed * star.speed * 0.28) % 1) * W
     const sy = ((star.y - elapsed * star.speed * 0.18 + 10) % 1) * H
@@ -184,144 +562,407 @@ export function drawQuoteVideoFrame(
     ctx.fill()
   }
 
-  // 4. Top header
   const pad = 56
-  const topY = H > 1000 ? 92 : 68
-  if (scene.cover) {
-    const cs = 48
-    ctx.save()
-    ctx.beginPath()
-    ctx.arc(pad + cs / 2, topY + cs / 2, cs / 2, 0, Math.PI * 2)
-    ctx.clip()
-    ctx.drawImage(scene.cover, pad, topY, cs, cs)
-    ctx.restore()
-    ctx.strokeStyle = 'rgba(248, 242, 230, 0.35)'
-    ctx.lineWidth = 1.5
-    ctx.beginPath()
-    ctx.arc(pad + cs / 2, topY + cs / 2, cs / 2 + 1, 0, Math.PI * 2)
-    ctx.stroke()
-  }
+  const topY = H > 1000 ? 92 : H <= 760 ? 48 : 66
+  drawCoverCircle(ctx, scene.cover, pad, topY, 48, 'rgba(248, 242, 230, 0.35)')
   ctx.textBaseline = 'alphabetic'
-  ctx.font = `600 22px ${SERIF}`
+  ctx.textAlign = 'left'
+  ctx.font = `600 22px ${titleFontFamily(scene.font)}`
   ctx.fillStyle = '#f8f2e6'
   ctx.fillText('次要人生 · 贝儿说', pad + 64, topY + 22)
   ctx.font = `400 16px ${SANS}`
   ctx.fillStyle = 'rgba(217, 205, 184, 0.68)'
   ctx.fillText(`${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, pad + 64, topY + 44)
 
-  // 5. Synced karaoke lyrics stage (clipped softly to center region)
-  const stageTop = topY + 96
-  const stageBottom = H - (H > 1000 ? 250 : 210)
-  const stageMid = (stageTop + stageBottom) / 2
-  const fontSize = H > 1000 ? 36 : 34
-  const lineH = Math.round(fontSize * 1.58)
-  const blockGap = 28
+  const stageTop = topY + 76
+  const stageBottom = H - (scene.showWave ? (H > 1000 ? 236 : 196) : 148)
+  paintScrollingLyrics(ctx, scene, absSec, {
+    stageTop,
+    stageBottom,
+    x: pad + 8,
+    blurDistant: true,
+    activeColor: '#f8f2e6',
+    pastColor: 'rgba(228, 216, 195, 0.34)',
+    futureColor: 'rgba(228, 216, 195, 0.54)',
+    farColor: 'rgba(228, 216, 195, 0.24)',
+    activeShadow: `${tint}88`,
+  })
 
-  // Find active cue index & fractional scroll center
-  let activeIdx = 0
-  for (let i = 0; i < cues.length; i += 1) {
-    if (absSec >= cues[i].startSec - 0.1) activeIdx = i
-  }
-  const blockHeights = wrapped.map(lines => lines.length * lineH + blockGap)
-  const blockCenters: number[] = []
-  let accY = 0
-  for (let i = 0; i < blockHeights.length; i += 1) {
-    blockCenters.push(accY + (blockHeights[i] - blockGap) / 2)
-    accY += blockHeights[i]
-  }
-  // Smooth ease between active cue and the next cue right before transition
-  let focusY = blockCenters[activeIdx] ?? 0
-  if (activeIdx + 1 < cues.length) {
-    const nextStart = cues[activeIdx + 1].startSec
-    const lead = 0.35
-    if (absSec > nextStart - lead) {
-      const t = Math.min(1, Math.max(0, (absSec - (nextStart - lead)) / lead))
-      const ease = t * t * (3 - 2 * t)
-      focusY = blockCenters[activeIdx] + (blockCenters[activeIdx + 1] - blockCenters[activeIdx]) * ease
-    }
+  if (scene.showWave) {
+    drawWaveform(ctx, W, stageBottom + 36, elapsed, level, progress, tint, 'rgba(241, 227, 200, 0.26)')
   }
 
-  ctx.save()
-  ctx.beginPath()
-  ctx.rect(0, stageTop, W, stageBottom - stageTop)
-  ctx.clip()
-
-  const originY = stageMid - focusY
-  let cursorY = originY
-  for (let i = 0; i < cues.length; i += 1) {
-    const lines = wrapped[i]
-    const isActive = i === activeIdx
-    const isPast = i < activeIdx
-    const center = cursorY + (lines.length * lineH) / 2
-    const dist = Math.abs(center - stageMid) / ((stageBottom - stageTop) * 0.54)
-    const edgeFade = Math.max(0, Math.min(1, 1 - Math.max(0, dist - 0.55) / 0.48))
-
-    if (edgeFade > 0.02) {
-      ctx.save()
-      ctx.font = `${isActive ? 600 : 400} ${fontSize}px ${SERIF}`
-      const alpha = (isActive ? 1 : isPast ? 0.36 : 0.54) * edgeFade
-      ctx.fillStyle = isActive
-        ? `rgba(248, 242, 230, ${alpha.toFixed(3)})`
-        : `rgba(228, 216, 195, ${alpha.toFixed(3)})`
-      if (isActive) {
-        ctx.shadowColor = `${tint}77`
-        ctx.shadowBlur = 24
-      }
-      lines.forEach((line, lIdx) => {
-        ctx.fillText(line, pad + 8, cursorY + fontSize + lIdx * lineH)
-      })
-      ctx.restore()
-    }
-    cursorY += blockHeights[i]
-  }
-  ctx.restore()
-
-  // Soft vertical edge masks over lyrics stage
-  const topMask = ctx.createLinearGradient(0, stageTop, 0, stageTop + 72)
-  topMask.addColorStop(0, 'rgba(10, 14, 36, 0.92)')
-  topMask.addColorStop(1, 'rgba(10, 14, 36, 0)')
-  ctx.fillStyle = topMask
-  ctx.fillRect(0, stageTop, W, 72)
-
-  const botMask = ctx.createLinearGradient(0, stageBottom - 72, 0, stageBottom)
-  botMask.addColorStop(0, 'rgba(16, 21, 54, 0)')
-  botMask.addColorStop(1, 'rgba(16, 21, 54, 0.94)')
-  ctx.fillStyle = botMask
-  ctx.fillRect(0, stageBottom - 72, W, 72)
-
-  // 6. Voice-reactive starlight waveform
-  const waveY = stageBottom + 44
-  const bars = 28
-  const barGap = 8
-  const barW = 4
-  const totalWaveW = bars * barW + (bars - 1) * barGap
-  const waveX = (W - totalWaveW) / 2
-  for (let i = 0; i < bars; i += 1) {
-    const centerWeight = 1 - Math.abs((i / (bars - 1)) * 2 - 1) * 0.72
-    const ripple = 0.45 + 0.55 * Math.abs(Math.sin(elapsed * 5.2 + i * 0.55))
-    const h = Math.max(4, (4 + level * 42 * ripple) * centerWeight)
-    ctx.fillStyle = i / bars <= progress ? tint : 'rgba(241, 227, 200, 0.28)'
-    ctx.beginPath()
-    ctx.roundRect(waveX + i * (barW + barGap), waveY - h / 2, barW, h, 2)
-    ctx.fill()
-  }
-
-  // 7. Footer: episode title + progress bar
-  const footY = H - 104
+  const footY = H - 86
   ctx.fillStyle = 'rgba(241, 227, 200, 0.14)'
-  ctx.fillRect(pad, footY - 34, W - pad * 2, 2.5)
+  ctx.fillRect(pad, footY - 30, W - pad * 2, 2.5)
   ctx.fillStyle = '#f8f2e6'
-  ctx.fillRect(pad, footY - 34, (W - pad * 2) * progress, 2.5)
+  ctx.fillRect(pad, footY - 30, (W - pad * 2) * progress, 2.5)
 
-  ctx.font = `600 21px ${SERIF}`
+  ctx.font = `600 21px ${titleFontFamily(scene.font)}`
   ctx.fillStyle = 'rgba(248, 242, 230, 0.88)'
-  const epTitle = wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? ''
-  ctx.fillText(epTitle, pad, footY)
+  ctx.fillText(wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? '', pad, footY)
 
   ctx.font = `400 15px ${SANS}`
   ctx.fillStyle = 'rgba(217, 205, 184, 0.54)'
   const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : 'beiershuo.chenxi.dev'
-  ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 28)
+  ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 26)
+}
+
+function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+  const { width: W, height: H, startSec, durationSec } = scene
+  const absSec = startSec + elapsed
+  const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
+  const seal = '#b44838'
+
+  const bg = ctx.createLinearGradient(0, 0, W, H)
+  bg.addColorStop(0, '#f7f1e5')
+  bg.addColorStop(0.55, '#f2eadc')
+  bg.addColorStop(1, '#eae0ce')
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+
+  if (scene.grainTile) {
+    const pat = ctx.createPattern(scene.grainTile, 'repeat')
+    if (pat) {
+      ctx.fillStyle = pat
+      ctx.fillRect(0, 0, W, H)
+    }
+  }
+
+  const inset = 34
+  ctx.strokeStyle = 'rgba(38, 33, 27, 0.14)'
+  ctx.lineWidth = 1
+  ctx.strokeRect(inset, inset, W - inset * 2, H - inset * 2)
+
+  const pad = 64
+  const topY = H > 1000 ? 96 : H <= 760 ? 70 : 78
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  ctx.font = `400 18px ${SERIF}`
+  ctx.fillStyle = 'rgba(38, 33, 27, 0.55)'
+  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, pad, topY)
+
+  ctx.font = `400 16px ${SANS}`
+  ctx.textAlign = 'right'
+  ctx.fillStyle = 'rgba(38, 33, 27, 0.45)'
+  ctx.fillText(timeLabel(absSec), W - pad - 42, topY)
+  ctx.textAlign = 'left'
+
+  const sealSize = 28
+  const sx = W - pad - sealSize
+  const sy = topY - 21
+  ctx.strokeStyle = seal
+  ctx.lineWidth = 1.6
+  ctx.strokeRect(sx, sy, sealSize, sealSize)
+  ctx.font = `600 16px ${SERIF}`
+  ctx.fillStyle = seal
+  ctx.textAlign = 'center'
+  ctx.fillText('贝', sx + sealSize / 2, sy + 20)
+  ctx.textAlign = 'left'
+
+  ctx.fillStyle = 'rgba(38, 33, 27, 0.14)'
+  ctx.fillRect(pad, topY + 18, W - pad * 2, 1)
+
+  ctx.font = `600 108px ${SERIF}`
+  ctx.fillStyle = 'rgba(180, 72, 56, 0.11)'
+  ctx.fillText('“', pad - 14, topY + 118)
+
+  const stageTop = topY + 42
+  const stageBottom = H - (scene.showWave ? (H > 1000 ? 240 : 198) : 146)
+  paintScrollingLyrics(ctx, scene, absSec, {
+    stageTop,
+    stageBottom,
+    x: pad + 18,
+    activeColor: '#1e1a16',
+    pastColor: 'rgba(38, 33, 27, 0.28)',
+    futureColor: 'rgba(38, 33, 27, 0.44)',
+    activeBarColor: seal,
+  })
+
+  if (scene.showWave) {
+    drawWaveform(ctx, W, stageBottom + 36, elapsed, level, progress, seal, 'rgba(38, 33, 27, 0.16)', 26)
+  }
+
+  const footY = H - 86
+  ctx.fillStyle = 'rgba(38, 33, 27, 0.12)'
+  ctx.fillRect(pad, footY - 30, W - pad * 2, 1.5)
+  ctx.fillStyle = seal
+  ctx.fillRect(pad, footY - 30, (W - pad * 2) * progress, 1.5)
+
+  ctx.font = `600 20px ${titleFontFamily(scene.font)}`
+  ctx.fillStyle = '#25201b'
+  ctx.fillText(wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? '', pad, footY)
+
+  ctx.font = `400 14.5px ${SANS}`
+  ctx.fillStyle = 'rgba(38, 33, 27, 0.5)'
+  const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : '贝儿说 · beiershuo.chenxi.dev'
+  ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 24)
+}
+
+function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+  const { width: W, height: H, tint, cues, wrapped, fontSize, font, startSec, durationSec } = scene
+  const absSec = startSec + elapsed
+  const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
+
+  ctx.fillStyle = '#07080d'
+  ctx.fillRect(0, 0, W, H)
+
+  const breath = 1 + Math.sin(elapsed * 0.7) * 0.08 + level * 0.18
+  const bx = W * (0.5 + Math.sin(elapsed * 0.28) * 0.14)
+  const by = H * (0.42 + Math.cos(elapsed * 0.22) * 0.06)
+  const bokeh = ctx.createRadialGradient(bx, by, 0, bx, by, W * 0.56 * breath)
+  bokeh.addColorStop(0, `${tint}38`)
+  bokeh.addColorStop(0.45, 'rgba(232, 196, 141, 0.10)')
+  bokeh.addColorStop(1, 'rgba(7, 8, 13, 0)')
+  ctx.fillStyle = bokeh
+  ctx.fillRect(0, 0, W, H)
+
+  if (scene.grainTile) {
+    const pat = ctx.createPattern(scene.grainTile, 'repeat')
+    if (pat) {
+      ctx.fillStyle = pat
+      ctx.fillRect(0, 0, W, H)
+    }
+  }
+
+  const barH = H > 1000 ? 118 : H <= 760 ? 72 : 84
+  ctx.fillStyle = '#030408'
+  ctx.fillRect(0, 0, W, barH)
+  ctx.fillRect(0, H - barH, W, barH)
+  ctx.fillStyle = 'rgba(232, 196, 141, 0.16)'
+  ctx.fillRect(0, barH, W, 1)
+  ctx.fillRect(0, H - barH, W, 1)
+
+  const pad = 48
+  ctx.textBaseline = 'middle'
+  ctx.font = `400 16px ${SERIF}`
+  ctx.fillStyle = 'rgba(241, 227, 200, 0.75)'
+  ctx.textAlign = 'left'
+  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, pad, barH / 2)
+
+  ctx.font = `400 15px ${SANS}`
+  ctx.fillStyle = 'rgba(232, 196, 141, 0.78)'
+  ctx.textAlign = 'right'
+  ctx.fillText(`●  ${timeLabel(absSec)}`, W - pad, barH / 2)
+
+  const activeIdx = activeIndexAt(cues, absSec)
+  const activeCue = cues[activeIdx]
+  const sinceStart = Math.max(0, absSec - activeCue.startSec)
+  const enterAlpha = Math.min(1, sinceStart / 0.32)
+  const enterLift = (1 - enterAlpha) * 10
+  const lines = wrapped[activeIdx] ?? []
+  const lineH = Math.round(fontSize * 1.62)
+  const totalH = lines.length * lineH
+  const midY = H * 0.51
+  const family = lyricFontFamily(font)
+
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'alphabetic'
+
+  if (activeIdx > 0) {
+    const prevLines = wrapped[activeIdx - 1]
+    const prevLine = prevLines[prevLines.length - 1]
+    ctx.save()
+    ctx.font = `400 ${Math.round(fontSize * 0.62)}px ${family}`
+    ctx.fillStyle = 'rgba(217, 205, 184, 0.24)'
+    ctx.fillText(prevLine, W / 2, midY - totalH / 2 - 36)
+    ctx.restore()
+  }
+
+  ctx.save()
+  ctx.font = `600 ${fontSize}px ${family}`
+  ctx.fillStyle = `rgba(250, 244, 232, ${enterAlpha.toFixed(3)})`
+  ctx.shadowColor = 'rgba(232, 196, 141, 0.32)'
+  ctx.shadowBlur = 26
+  const startY = midY - totalH / 2 + fontSize + enterLift
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, W / 2, startY + idx * lineH)
+  })
+  ctx.restore()
+
+  if (scene.showWave) {
+    const pulseW = 48 + level * 110
+    ctx.fillStyle = 'rgba(232, 196, 141, 0.55)'
+    ctx.fillRect((W - pulseW) / 2, midY + totalH / 2 + 42, pulseW, 2)
+  }
+
+  ctx.fillStyle = 'rgba(241, 227, 200, 0.14)'
+  ctx.fillRect(0, H - barH, W, 2.5)
+  ctx.fillStyle = '#e8c48d'
+  ctx.fillRect(0, H - barH, W * progress, 2.5)
+
+  ctx.textBaseline = 'middle'
+  ctx.textAlign = 'center'
+  ctx.font = `400 18px ${titleFontFamily(scene.font)}`
+  ctx.fillStyle = 'rgba(241, 227, 200, 0.78)'
+  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', W / 2, H - barH / 2 - 9)
+  ctx.font = `400 13px ${SANS}`
+  ctx.fillStyle = 'rgba(217, 205, 184, 0.44)'
+  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W / 2, H - barH / 2 + 16)
+  ctx.textAlign = 'left'
+}
+
+function drawVinyl(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+  const { width: W, height: H, tint, startSec, durationSec } = scene
+  const absSec = startSec + elapsed
+  const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
+  const gold = '#e0be8a'
+
+  const bg = ctx.createLinearGradient(0, 0, 0, H)
+  bg.addColorStop(0, '#140f15')
+  bg.addColorStop(0.5, '#1d1620')
+  bg.addColorStop(1, '#120e15')
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+
+  const cx = W / 2
+  const cy = H > 1000 ? 370 : H <= 760 ? 226 : 285
+  const discR = H > 1000 ? 195 : H <= 760 ? 132 : 165
+
+  const halo = ctx.createRadialGradient(cx, cy, discR * 0.7, cx, cy, discR * (1.42 + level * 0.22))
+  halo.addColorStop(0, `${tint}42`)
+  halo.addColorStop(0.55, 'rgba(224, 190, 138, 0.14)')
+  halo.addColorStop(1, 'rgba(20, 15, 21, 0)')
+  ctx.fillStyle = halo
+  ctx.fillRect(0, 0, W, cy + discR * 2)
+
+  ctx.save()
+  ctx.translate(cx, cy)
+  ctx.rotate(elapsed * 0.55)
+
+  const discGrad = ctx.createRadialGradient(0, 0, discR * 0.25, 0, 0, discR)
+  discGrad.addColorStop(0, '#1e1b22')
+  discGrad.addColorStop(0.7, '#0f0d12')
+  discGrad.addColorStop(1, '#1b1820')
+  ctx.fillStyle = discGrad
+  ctx.beginPath()
+  ctx.arc(0, 0, discR, 0, Math.PI * 2)
+  ctx.fill()
+
+  ctx.lineWidth = 1
+  for (let r = discR * 0.42; r < discR - 8; r += 8) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)'
+    ctx.beginPath()
+    ctx.arc(0, 0, r, 0, Math.PI * 2)
+    ctx.stroke()
+  }
+
+  const sheen = ctx.createLinearGradient(-discR, -discR, discR, discR)
+  sheen.addColorStop(0, 'rgba(255, 245, 230, 0)')
+  sheen.addColorStop(0.46, 'rgba(255, 245, 230, 0.08)')
+  sheen.addColorStop(0.54, 'rgba(255, 245, 230, 0)')
+  ctx.fillStyle = sheen
+  ctx.beginPath()
+  ctx.arc(0, 0, discR, 0, Math.PI * 2)
+  ctx.fill()
+
+  const labelR = discR * 0.36
+  if (scene.cover) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(0, 0, labelR, 0, Math.PI * 2)
+    ctx.clip()
+    ctx.drawImage(scene.cover, -labelR, -labelR, labelR * 2, labelR * 2)
+    ctx.restore()
+  }
+  ctx.strokeStyle = gold
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.arc(0, 0, labelR, 0, Math.PI * 2)
+  ctx.stroke()
+
+  ctx.fillStyle = '#140f15'
+  ctx.beginPath()
+  ctx.arc(0, 0, 8, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+
+  ctx.strokeStyle = 'rgba(224, 190, 138, 0.25)'
+  ctx.lineWidth = 1.5
+  ctx.beginPath()
+  ctx.arc(cx, cy, discR + 1, 0, Math.PI * 2)
+  ctx.stroke()
+
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'center'
+  ctx.font = `400 16px ${SERIF}`
+  ctx.fillStyle = 'rgba(224, 190, 138, 0.78)'
+  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, cx, H > 1000 ? 104 : H <= 760 ? 54 : 74)
+
+  const stageTop = cy + discR + 28
+  const stageBottom = H - (H > 1000 ? 184 : 148)
+  paintScrollingLyrics(ctx, scene, absSec, {
+    stageTop,
+    stageBottom,
+    x: cx,
+    align: 'center',
+    blurDistant: true,
+    activeColor: '#faf2e6',
+    pastColor: 'rgba(224, 210, 192, 0.3)',
+    futureColor: 'rgba(224, 210, 192, 0.5)',
+    farColor: 'rgba(224, 210, 192, 0.22)',
+    activeShadow: 'rgba(224, 190, 138, 0.45)',
+  })
+
+  const pad = 56
+  const footY = H - 78
+  ctx.fillStyle = 'rgba(224, 190, 138, 0.16)'
+  ctx.fillRect(pad, footY - 28, W - pad * 2, 2)
+  ctx.fillStyle = gold
+  ctx.fillRect(pad, footY - 28, (W - pad * 2) * progress, 2)
+
+  ctx.textAlign = 'center'
+  ctx.font = `600 19px ${titleFontFamily(scene.font)}`
+  ctx.fillStyle = 'rgba(248, 240, 228, 0.88)'
+  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', cx, footY)
+  ctx.font = `400 13.5px ${SANS}`
+  ctx.fillStyle = 'rgba(217, 205, 184, 0.5)'
+  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', cx, footY + 24)
+  ctx.textAlign = 'left'
+}
+
+/** Paint a single video frame at local clip time `elapsed` (0 .. scene.durationSec) with voice amplitude `level` (0..1). */
+export function drawQuoteVideoFrame(
+  ctx: CanvasRenderingContext2D,
+  scene: PreparedScene,
+  elapsed: number,
+  level = 0.25,
+) {
+  if (scene.style === 'burgundy') {
+    drawEditorialCover(ctx, scene, elapsed, level, {
+      bgTop: '#4e141f', bgMid: '#3f0e17', bgBot: '#2d0910',
+      dot: 'rgba(255, 224, 212, 0.08)', accent: '#f0cbb0',
+      title: 'rgba(248, 236, 224, 0.92)', active: '#ffffff',
+      muted: 'rgba(235, 204, 196, 0.48)', far: 'rgba(235, 204, 196, 0.24)',
+    })
+  } else if (scene.style === 'forest') {
+    drawEditorialCover(ctx, scene, elapsed, level, {
+      bgTop: '#133028', bgMid: '#0e251f', bgBot: '#081814',
+      dot: 'rgba(214, 242, 226, 0.07)', accent: '#bfe9cf',
+      title: 'rgba(236, 244, 238, 0.92)', active: '#f7fbf8',
+      muted: 'rgba(196, 220, 208, 0.46)', far: 'rgba(196, 220, 208, 0.22)',
+    })
+  } else if (scene.style === 'paper') {
+    drawPaper(ctx, scene, elapsed, level)
+  } else if (scene.style === 'cinema') {
+    drawCinema(ctx, scene, elapsed, level)
+  } else if (scene.style === 'vinyl') {
+    drawVinyl(ctx, scene, elapsed, level)
+  } else {
+    drawNebula(ctx, scene, elapsed, level)
+  }
+}
+
+/** Export a crisp still PNG of the current style & frame (handy as a Xiaohongshu video cover!). */
+export async function renderStyleCoverPng(spec: QuoteVideoSpec, elapsed = 0.6): Promise<Blob> {
+  const scene = await prepareQuoteScene(spec)
+  const canvas = document.createElement('canvas')
+  canvas.width = scene.width
+  canvas.height = scene.height
+  drawQuoteVideoFrame(canvas.getContext('2d')!, scene, elapsed, 0.35)
+  return new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(blob => (blob ? resolve(blob) : reject(new Error('封面生成失败'))), 'image/png'),
+  )
 }
 
 async function fetchEpisodeAudio(
@@ -402,7 +1043,6 @@ function sliceAudio(buffer: AudioBuffer, startSec: number, durationSec: number) 
     planes.push(out)
   }
 
-  // Per-frame RMS levels (0..1) for the voice-reactive waveform
   const totalFrames = Math.ceil((length / sr) * FPS)
   const samplesPerFrame = Math.max(1, Math.floor(sr / FPS))
   const levels = new Float32Array(totalFrames)
@@ -452,7 +1092,7 @@ async function canUseWebCodecs(width: number, height: number, sampleRate: number
   return null
 }
 
-/** Export a starry lyric clip video with real podcast audio (offline WebCodecs MP4, or MediaRecorder fallback). */
+/** Export a lyric clip video with real podcast audio (offline WebCodecs MP4, or MediaRecorder fallback). */
 export async function renderQuoteVideo(
   spec: QuoteVideoSpec,
   onProgress: (pct: number, label: string) => void,
@@ -480,7 +1120,7 @@ async function encodeWebCodecsMp4(
   onProgress: (pct: number, label: string) => void,
   signal?: AbortSignal,
 ): Promise<VideoResult> {
-  onProgress(48, '正在编码原声与星空画面…')
+  onProgress(48, '正在编码原声与画面…')
   const target = new ArrayBufferTarget()
   const muxer = new Muxer({
     target,
@@ -513,7 +1153,6 @@ async function encodeWebCodecsMp4(
     bitrate: 128_000,
   })
 
-  // 1. Encode audio in 1-second planar chunks
   const chunkFrames = sliced.sampleRate
   for (let offset = 0; offset < sliced.length; offset += chunkFrames) {
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
@@ -535,7 +1174,6 @@ async function encodeWebCodecsMp4(
     audioData.close()
   }
 
-  // 2. Render & encode video frames offline (faster than real time)
   const canvas = document.createElement('canvas')
   canvas.width = scene.width
   canvas.height = scene.height
@@ -561,7 +1199,7 @@ async function encodeWebCodecsMp4(
 
     if (frame % 10 === 0 || frame === totalFrames - 1) {
       const pct = 50 + Math.round(((frame + 1) / totalFrames) * 46)
-      onProgress(pct, `正在合成星空视频 (${Math.min(Math.ceil(elapsed), Math.ceil(scene.durationSec))}/${Math.ceil(scene.durationSec)} 秒)…`)
+      onProgress(pct, `正在合成视频 (${Math.min(Math.ceil(elapsed), Math.ceil(scene.durationSec))}/${Math.ceil(scene.durationSec)} 秒)…`)
       await new Promise(resolve => setTimeout(resolve, 0))
     }
   }
