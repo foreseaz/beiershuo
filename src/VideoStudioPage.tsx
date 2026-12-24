@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, Download, Eye, EyeOff, Film, Image as ImageIcon, Layers, Move, Pause, Play,
+  ArrowDown, ArrowLeft, ArrowUp, Check, Download, Eye, EyeOff, Film, Image as ImageIcon, Layers, Move, Pause, Pencil, Play,
   RotateCcw, Search, Share2, SlidersHorizontal, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, X,
 } from 'lucide-react'
 import { episodeLabel, shortTitle, timeLabel, type Atlas, type Episode } from './domain'
@@ -29,6 +29,7 @@ type StudioDraft = {
   bg?: { blur: number; dim: number; matte: number; dataUrl?: string }
   leftWidth?: number
   rightWidth?: number
+  editedTexts?: Record<string, string>
 }
 
 const DRAFT_KEY = 'beiershuo.studio.draft.v1'
@@ -189,9 +190,17 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
     return () => { live = false }
   }, [bundle])
 
-  const allCues = useMemo(
+  const rawCues = useMemo(
     () => (bundle && episode ? getEpisodeLyrics(bundle, episode.id, episode.title).cues : []),
     [bundle, episode],
+  )
+  const [editedTexts, setEditedTexts] = useState<Record<string, string>>(() => initialDraft.editedTexts ?? {})
+  const [editingCueId, setEditingCueId] = useState<string | null>(null)
+  const [editingDraft, setEditingDraft] = useState('')
+
+  const allCues = useMemo(
+    () => rawCues.map(cue => (editedTexts[cue.id] !== undefined ? { ...cue, text: editedTexts[cue.id] } : cue)),
+    [rawCues, editedTexts],
   )
 
   const [range, setRange] = useState<[number, number] | null>(() => {
@@ -274,6 +283,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
       bg: { ...bgParams, dataUrl: bgDataUrl || undefined },
       leftWidth,
       rightWidth,
+      editedTexts,
     })
     const params = new URLSearchParams({
       episode: episode.id,
@@ -281,7 +291,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
       to: String(safeRange[1]),
     })
     window.history.replaceState(window.history.state, '', `/studio?${params}`)
-  }, [episode, safeRange, style, aspect, font, layout, bgParams, bgDataUrl, leftWidth, rightWidth])
+  }, [episode, safeRange, style, aspect, font, layout, bgParams, bgDataUrl, leftWidth, rightWidth, editedTexts])
 
   const tint = useMemo(() => {
     const firstTopic = episode?.topicIds?.[0]
@@ -759,6 +769,32 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
     setRange([Math.min(idx, safeRange[0]), idx])
   }
 
+  const startEditCue = (cue: LyricCue) => {
+    setEditingCueId(cue.id)
+    setEditingDraft(cue.text)
+  }
+
+  const commitEditCue = (cueId: string, originalText: string) => {
+    const trimmed = editingDraft.trim()
+    setEditedTexts(prev => {
+      const next = { ...prev }
+      if (!trimmed || trimmed === originalText) delete next[cueId]
+      else next[cueId] = trimmed
+      return next
+    })
+    setEditingCueId(null)
+  }
+
+  const resetCueText = (cueId: string) => {
+    setEditedTexts(prev => {
+      if (!(cueId in prev)) return prev
+      const next = { ...prev }
+      delete next[cueId]
+      return next
+    })
+    setEditingCueId(null)
+  }
+
   const filteredCues = useMemo(() => {
     const q = cueQuery.trim().toLowerCase()
     const mapped = allCues.map((cue, index) => ({ cue, index }))
@@ -948,7 +984,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                 </div>
               </div>
               <p className="vs-range-hint">
-                点任意一句定起点，再点另一句定终点；也可悬停直接点「设起点 / 设终点」
+                点任意一句定起点，再点另一句定终点；双击或点「改字」可修正错别字
               </p>
             </div>
           )}
@@ -987,6 +1023,10 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                 ? Math.max(1, Math.round(allCues[previewHi].endSec - allCues[previewLo].startSec))
                 : null
 
+              const isEditing = editingCueId === cue.id
+              const originalText = rawCues[index]?.text ?? cue.text
+              const isEdited = editedTexts[cue.id] !== undefined
+
               return (
                 <div
                   key={cue.id}
@@ -1001,47 +1041,89 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                     isEnd ? 'is-end' : '',
                     inPreview && !inRange ? 'is-preview' : '',
                     isLive ? 'is-live' : '',
+                    isEditing ? 'is-editing' : '',
                   ].filter(Boolean).join(' ')}
-                  onMouseEnter={() => { if (pickAnchor !== null) setHoverCueIdx(index) }}
+                  onMouseEnter={() => { if (pickAnchor !== null && !isEditing) setHoverCueIdx(index) }}
                 >
-                  <button
-                    type="button"
-                    disabled={exporting}
-                    className="vs-cue-main"
-                    onClick={() => handleCuePick(index)}
-                  >
-                    <span className="vs-cue-meta-col">
-                      <span className="vs-cue-time">{timeLabel(cue.startSec)}</span>
-                      {isStart && isEnd && <span className="vs-cue-badge is-both">起 · 止</span>}
-                      {isStart && !isEnd && <span className="vs-cue-badge is-start">起点</span>}
-                      {!isStart && isEnd && <span className="vs-cue-badge is-end">终点</span>}
-                    </span>
-                    <span className="vs-cue-text">{cue.text}</span>
-                  </button>
-
-                  {previewSpanSec !== null ? (
-                    <span className="vs-cue-preview-pill">
-                      设为终点 · {previewHi! - previewLo! + 1} 句 · {formatDuration(previewSpanSec)}
-                    </span>
-                  ) : !exporting && pickAnchor === null && (
-                    <div className="vs-cue-quick">
-                      <button
-                        type="button"
-                        className={isStart ? 'is-current' : ''}
-                        onClick={e => { e.stopPropagation(); setExplicitStart(index) }}
-                        title="把这一句设为片段起点"
-                      >
-                        设起点
-                      </button>
-                      <button
-                        type="button"
-                        className={isEnd ? 'is-current' : ''}
-                        onClick={e => { e.stopPropagation(); setExplicitEnd(index) }}
-                        title="把这一句设为片段终点"
-                      >
-                        设终点
-                      </button>
+                  {isEditing ? (
+                    <div className="vs-cue-editor">
+                      <div className="vs-cue-editor-head">
+                        <span className="vs-cue-time">{timeLabel(cue.startSec)} · 修正字幕文本</span>
+                        {isEdited && (
+                          <button type="button" className="vs-cue-reset" onClick={() => resetCueText(cue.id)}>
+                            恢复原文
+                          </button>
+                        )}
+                      </div>
+                      <textarea
+                        className="vs-cue-textarea"
+                        value={editingDraft}
+                        rows={Math.max(2, Math.min(5, Math.ceil(editingDraft.length / 18)))}
+                        autoFocus
+                        onChange={e => setEditingDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Escape') { e.preventDefault(); setEditingCueId(null) }
+                          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commitEditCue(cue.id, originalText) }
+                        }}
+                      />
+                      <div className="vs-cue-editor-actions">
+                        <button type="button" className="vs-mini-btn" onClick={() => setEditingCueId(null)}>取消</button>
+                        <button type="button" className="vs-mini-btn vs-mini-btn--save" onClick={() => commitEditCue(cue.id, originalText)}>
+                          <Check size={12} /> 保存
+                        </button>
+                      </div>
                     </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        className="vs-cue-main"
+                        onClick={() => handleCuePick(index)}
+                        onDoubleClick={e => { e.preventDefault(); if (!exporting) startEditCue(cue) }}
+                      >
+                        <span className="vs-cue-meta-col">
+                          <span className="vs-cue-time">{timeLabel(cue.startSec)}</span>
+                          {isStart && isEnd && <span className="vs-cue-badge is-both">起 · 止</span>}
+                          {isStart && !isEnd && <span className="vs-cue-badge is-start">起点</span>}
+                          {!isStart && isEnd && <span className="vs-cue-badge is-end">终点</span>}
+                          {isEdited && <span className="vs-cue-edited">已改</span>}
+                        </span>
+                        <span className="vs-cue-text">{cue.text}</span>
+                      </button>
+
+                      {previewSpanSec !== null ? (
+                        <span className="vs-cue-preview-pill">
+                          设为终点 · {previewHi! - previewLo! + 1} 句 · {formatDuration(previewSpanSec)}
+                        </span>
+                      ) : !exporting && pickAnchor === null && (
+                        <div className="vs-cue-quick">
+                          <button
+                            type="button"
+                            onClick={e => { e.stopPropagation(); startEditCue(cue) }}
+                            title="编辑这一句（修正错别字或标点）"
+                          >
+                            <Pencil size={10} aria-hidden="true" /> 改字
+                          </button>
+                          <button
+                            type="button"
+                            className={isStart ? 'is-current' : ''}
+                            onClick={e => { e.stopPropagation(); setExplicitStart(index) }}
+                            title="把这一句设为片段起点"
+                          >
+                            设起点
+                          </button>
+                          <button
+                            type="button"
+                            className={isEnd ? 'is-current' : ''}
+                            onClick={e => { e.stopPropagation(); setExplicitEnd(index) }}
+                            title="把这一句设为片段终点"
+                          >
+                            设终点
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )

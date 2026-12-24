@@ -2090,11 +2090,37 @@ button.player-title:hover { text-decoration: underline; text-decoration-color: r
 .vs-cue-row:hover .vs-cue-quick,
 .vs-cue-row:focus-within .vs-cue-quick { opacity: 1; pointer-events: auto; }
 .vs-cue-quick button {
+  display: inline-flex; align-items: center; gap: 3px;
   padding: 3px 7px; border-radius: 6px; border: 0; background: transparent;
   font: 500 11px var(--sans); color: var(--ivory-soft); cursor: pointer; white-space: nowrap;
 }
 .vs-cue-quick button:hover { background: rgba(241, 227, 200, 0.2); color: #fff; }
 .vs-cue-quick button.is-current { background: var(--ivory); color: #111532; font-weight: 600; }
+
+.vs-cue-edited {
+  display: inline-block; padding: 1px 5px; border-radius: 4px;
+  background: rgba(167, 186, 255, 0.18); color: #c7d5ff; font: 500 9.5px/1.3 var(--sans);
+}
+.vs-cue-row.is-editing {
+  background: rgba(14, 18, 44, 0.92); border-left-color: var(--ivory);
+  border-radius: 10px; margin: 4px 0;
+}
+.vs-cue-editor { display: grid; gap: 7px; padding: 9px 10px; }
+.vs-cue-editor-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.vs-cue-reset {
+  border: 0; background: transparent; padding: 0; color: var(--ivory-dim);
+  font: 500 11px var(--sans); cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
+}
+.vs-cue-reset:hover { color: var(--ivory-bright); }
+.vs-cue-textarea {
+  width: 100%; resize: vertical; padding: 7px 9px; border-radius: 8px;
+  border: 1px solid rgba(241, 227, 200, 0.35); background: rgba(6, 9, 24, 0.8);
+  color: #fff; font: 400 13.5px/1.55 var(--serif); outline: none;
+}
+.vs-cue-textarea:focus { border-color: var(--ivory); }
+.vs-cue-editor-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.vs-mini-btn--save { border-color: var(--ivory); background: var(--ivory); color: #111532; font-weight: 600; }
+.vs-mini-btn--save:hover { background: #fff; color: #111532; }
 
 .vs-cue-preview-pill {
   position: absolute; right: 8px; top: 6px; padding: 2px 8px; border-radius: 99px;
