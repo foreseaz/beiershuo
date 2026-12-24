@@ -228,11 +228,16 @@ export function LyricsPlayer({
     const container = scroller.current
     const el = lineRefs.current.get(cueId)
     if (!container || !el) return
-    const targetTop = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight * 0.5
-    ignoreScrollUntil.current = Date.now() + (instant ? 140 : 650)
+    const elRect = el.getBoundingClientRect()
+    const boxRect = container.getBoundingClientRect()
+    const elTopInScroll = (elRect.top - boxRect.top) + container.scrollTop
+    const targetTop = Math.max(0, elTopInScroll - container.clientHeight * 0.38 + elRect.height * 0.5)
+    const farJump = Math.abs(targetTop - container.scrollTop) > container.clientHeight * 2.5
+    const useInstant = instant || reducedMotion || farJump
+    ignoreScrollUntil.current = Date.now() + (useInstant ? 180 : 900)
     container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: instant || reducedMotion ? 'auto' : 'smooth',
+      top: targetTop,
+      behavior: useInstant ? 'auto' : 'smooth',
     })
   }, [reducedMotion])
 
@@ -260,12 +265,16 @@ export function LyricsPlayer({
   const jumpToTime = useCallback((seconds: number, title?: string) => {
     const target = Math.max(0, Math.min(seconds, totalDuration))
     setFollowing(true)
+    if (cues.length) {
+      const targetCue = cues.find(cue => cue.endSec >= target) ?? cues[cues.length - 1]
+      if (targetCue) scrollToCue(targetCue.id)
+    }
     if (isThisEpisodePlaying) {
       player.seek(target, true)
     } else {
       onPlayAt(episode, target, title ?? shortTitle(episode))
     }
-  }, [episode, isThisEpisodePlaying, onPlayAt, player, totalDuration])
+  }, [cues, episode, isThisEpisodePlaying, onPlayAt, player, scrollToCue, totalDuration])
 
   const togglePlayback = useCallback(() => {
     if (isThisEpisodePlaying) {
