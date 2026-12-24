@@ -104,10 +104,11 @@ export function entityPath(entity: Pick<Entity, 'kind' | 'id'>) {
   return `/${ENTITY_ROUTES[entity.kind]}/${entity.id}`
 }
 
-export type Route = { kind: EntityKind; id: string } | { index: EntityKind } | null
+export type Route = { kind: EntityKind; id: string } | { index: EntityKind } | { studio: true } | null
 
-/** `/people` → the people index, `/people/winnicott` → one person, anything else → the star map. */
+/** `/studio` → video studio, `/people` → the people index, `/people/winnicott` → one person, anything else → the star map. */
 export function parseRoute(pathname: string): Route {
+  if (/^\/studio\/?$/.test(pathname)) return { studio: true }
   const index = pathname.match(/^\/(people|books|films|concepts)\/?$/)
   if (index) return { index: (Object.keys(ENTITY_ROUTES) as EntityKind[]).find(key => ENTITY_ROUTES[key] === index[1])! }
   return parseEntityPath(pathname)

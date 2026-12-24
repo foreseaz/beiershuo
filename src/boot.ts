@@ -19,6 +19,12 @@ export function finishBoot() {
   }, UNFOLDING_MS)
 }
 
+/** Dismiss the star-map boot screen immediately for standalone pages such as `/studio`. */
+export function finishBootImmediate() {
+  document.getElementById('boot')?.remove()
+  delete root.dataset.boot
+}
+
 export function failBoot(message: string) {
   if (!root.dataset.boot) return
   const text = document.querySelector('#boot .boot-text')

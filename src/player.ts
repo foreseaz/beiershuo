@@ -56,6 +56,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   const [position, setPosition] = useState(0)
   const [duration, setDuration] = useState(0)
   const [rate, setRateState] = useState(() => getMemory().prefs.rate || 1)
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [error, setError] = useState('')
   // The audio events read these, so they never wait for a render.
   const cueRef = useRef<Cue | null>(null)
@@ -139,6 +140,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     }
     const onPlay = () => {
       setPlaying(true)
+      setAutoplayBlocked(false)
       finishedRef.current = false
       setFinishedState(false)
       syncSession()
@@ -208,6 +210,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
       return
     }
     setError('')
+    setAutoplayBlocked(false)
     setFinished(false)
     setLoading(true)
     setCue(next)
@@ -216,9 +219,13 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     audio.volume = 1
     if (audio.src !== episode.audioUrl) audio.src = episode.audioUrl
     audio.playbackRate = rateRef.current
-    const fail = () => {
+    const fail = (err?: unknown) => {
       setLoading(false)
-      setError('点一下播放按钮开始')
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        setAutoplayBlocked(true)
+      } else {
+        setError('点一下播放按钮开始')
+      }
     }
     if (audio.readyState >= 1) {
       audio.currentTime = startSec
@@ -327,5 +334,5 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   }, [])
 
   const next = cue ? nextOf(cue) : null
-  return { cue, playing, loading, finished, position, duration, rate, error, next, play, toggle, pause, resume, back, forward, seek, setRate, close }
+  return { cue, playing, loading, finished, position, duration, rate, autoplayBlocked, error, next, play, toggle, pause, resume, back, forward, seek, setRate, close }
 }

@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   ArrowUpRight, Bookmark, Captions, Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Film, History, Image as ImageIcon,
-  ListMusic, Pause, Play, RotateCcw, RotateCw, Scissors, Search, Share2, Sparkles, Trash2, X,
+  Link2, ListMusic, Pause, Play, RotateCcw, RotateCw, Scissors, Search, Share2, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { dayLabel, episodeLabel, shortTitle, timeLabel, type Entity, type Episode, type Topic } from './domain'
+import { track } from './analytics'
 import { useDialog, useDialogExit } from './dialog'
 import {
   addQuoteBookmark, getRecentEpisodeIds, getResumeTime, removeQuoteBookmark, useListeningMemory,
 } from './history'
 import { XiaoyuzhouIcon } from './platforms'
 import type { usePlayer } from './player'
-import { QuoteVideoDialog } from './QuoteVideoDialog'
 import type { QuoteShare } from './shareCard'
 import {
   getEpisodeBodyMentions, getEpisodeEchoes, getEpisodeLyrics, getEpisodeRibbon, getLoadedBundle,
@@ -64,29 +64,61 @@ export function LyricsPlayer({
   const [scrubbing, setScrubbing] = useState<number | null>(null)
   const [showSidebar, setShowSidebar] = useState(true)
 
-  // Quote selection & video export state
+  // Quote selection state
   const [clipMode, setClipMode] = useState(false)
   const [clipAnchor, setClipAnchor] = useState<number | null>(null)
   const [clipRange, setClipRange] = useState<[number, number] | null>(null)
-  const [videoOpen, setVideoOpen] = useState(false)
-  const wasPlayingBeforeVideo = useRef(false)
   const [pickerTab, setPickerTab] = useState<'all' | 'recent' | 'bookmarks'>('all')
   const [bookmarkSaved, setBookmarkSaved] = useState(false)
+  const [copiedNotice, setCopiedNotice] = useState('')
+  const noticeTimer = useRef(0)
 
-  const openVideoStudio = () => {
-    wasPlayingBeforeVideo.current = player.playing
-    if (player.playing) player.pause()
-    setVideoOpen(true)
-    onStudioChange?.(true)
-  }
+  const showToast = useCallback((text: string) => {
+    setCopiedNotice(text)
+    window.clearTimeout(noticeTimer.current)
+    noticeTimer.current = window.setTimeout(() => setCopiedNotice(''), 2600)
+  }, [])
 
-  const closeVideoStudio = () => {
-    setVideoOpen(false)
-    onStudioChange?.(false)
-    if (wasPlayingBeforeVideo.current) {
-      wasPlayingBeforeVideo.current = false
-      player.resume()
+  const shareTimestamp = useCallback(async (seconds: number, quoteText?: string) => {
+    const sec = Math.max(0, Math.floor(seconds))
+    const url = new URL(`/?${new URLSearchParams({ episode: episode.id, t: String(sec) })}`, window.location.origin).href
+    const stamp = `${episodeLabel(episode)} · ${timeLabel(sec)}`
+    const shareTitle = quoteText ? `「${quoteText}」— ${stamp}` : `${stamp} · ${shortTitle(episode)}`
+    track('timestamp_shared', { episode: episodeLabel(episode), start_sec: sec })
+    try {
+      await navigator.clipboard.writeText(url)
+      showToast(`已复制 ${stamp} 链接，打开即从这里播`)
+    } catch {
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: shareTitle, url })
+          showToast(`已分享 ${stamp}`)
+        } catch { return }
+      } else {
+        showToast(url)
+      }
     }
+  }, [episode, showToast])
+
+  useEffect(() => () => window.clearTimeout(noticeTimer.current), [])
+
+  /** Open the dedicated `/studio` Video Studio page in a new tab so edits never get lost on close. */
+  const openVideoStudio = (customRange?: [number, number] | null) => {
+    if (player.playing) player.pause()
+    onStudioChange?.(false)
+    const params = new URLSearchParams({ episode: episode.id })
+    const targetRange = customRange ?? clipRange
+    if (targetRange) {
+      params.set('from', String(targetRange[0]))
+      params.set('to', String(targetRange[1]))
+    } else {
+      params.set('t', String(Math.max(0, Math.floor(displayPosition))))
+    }
+    const url = `/studio?${params}`
+    track('studio_opened', { episode: episodeLabel(episode), has_range: Boolean(targetRange) })
+    const win = window.open(url, '_blank')
+    if (win) showToast('已在新标签页打开视频工坊，当前播放已暂停')
+    else window.location.assign(url)
   }
 
   const memory = useListeningMemory()
@@ -135,7 +167,6 @@ export function LyricsPlayer({
     setClipMode(false)
     setClipAnchor(null)
     setClipRange(null)
-    setVideoOpen(false)
   }, [episode.id])
 
   const { cues } = useMemo(() => {
@@ -339,7 +370,6 @@ export function LyricsPlayer({
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (videoOpen) return
       const target = event.target as HTMLElement | null
       const typing = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA'
       if (event.key === 'Escape') {
@@ -364,7 +394,7 @@ export function LyricsPlayer({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [clipMode, close, isThisEpisodePlaying, pickerOpen, player, searchOpen, togglePlayback, videoOpen])
+  }, [clipMode, close, isThisEpisodePlaying, pickerOpen, player, searchOpen, togglePlayback])
 
   const filteredEpisodes = useMemo(() => {
     const q = episodeFilter.trim().toLowerCase()
@@ -463,9 +493,17 @@ export function LyricsPlayer({
                   setMobileTab('lyrics')
                 }
               }}
-              title="选句生成金句卡片或星空原声视频"
+              title="选句收藏、生成金句卡片或打开视频工坊"
             >
-              <Scissors size={15} aria-hidden="true" /><span>{clipMode ? '退出摘录' : '摘录分享'}</span>
+              <Scissors size={15} aria-hidden="true" /><span>{clipMode ? '退出摘录' : '摘录'}</span>
+            </button>
+            <button
+              type="button"
+              className="lp-tool-btn"
+              onClick={() => openVideoStudio()}
+              title="在新页面打开原声视频工坊（支持自定义背景图与拖拽排版）"
+            >
+              <Film size={15} aria-hidden="true" /><span>视频工坊</span>
             </button>
             <button
               type="button"
@@ -841,20 +879,33 @@ export function LyricsPlayer({
                         </button>
                       ))}
                       {showSpeakerBadge && <span className="lp-speaker">{cue.speaker}</span>}
-                      <button
-                        ref={el => {
-                          if (el) lineRefs.current.set(cue.id, el)
-                          else lineRefs.current.delete(cue.id)
-                        }}
-                        type="button"
-                        className={`lp-line${isActive ? ' is-active' : isPast ? ' is-past' : ''}${isSelected ? ' is-selected' : ''}${clipMode ? ' is-clip-mode' : ''}`}
-                        aria-current={isActive ? 'true' : undefined}
-                        aria-pressed={clipMode ? isSelected : undefined}
-                        onClick={() => handleLineClick(cue)}
-                      >
-                        <span className="lp-line-time">{timeLabel(cue.startSec)}</span>
-                        <span className="lp-line-text">{renderHighlighted(cue.text)}</span>
-                      </button>
+                      <div className={`lp-line-row${isActive ? ' is-active' : ''}`}>
+                        <button
+                          ref={el => {
+                            if (el) lineRefs.current.set(cue.id, el)
+                            else lineRefs.current.delete(cue.id)
+                          }}
+                          type="button"
+                          className={`lp-line${isActive ? ' is-active' : isPast ? ' is-past' : ''}${isSelected ? ' is-selected' : ''}${clipMode ? ' is-clip-mode' : ''}`}
+                          aria-current={isActive ? 'true' : undefined}
+                          aria-pressed={clipMode ? isSelected : undefined}
+                          onClick={() => handleLineClick(cue)}
+                        >
+                          <span className="lp-line-time">{timeLabel(cue.startSec)}</span>
+                          <span className="lp-line-text">{renderHighlighted(cue.text)}</span>
+                        </button>
+                        {!clipMode && (
+                          <button
+                            type="button"
+                            className="lp-line-share"
+                            aria-label={`分享 ${timeLabel(cue.startSec)} 这一句`}
+                            title={`复制 ${timeLabel(cue.startSec)} 直达链接`}
+                            onClick={() => void shareTimestamp(cue.startSec, cue.text)}
+                          >
+                            <Link2 size={14} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )
                 })}
@@ -873,7 +924,23 @@ export function LyricsPlayer({
               </div>
             </div>
 
-            {!following && activeCueId && mobileTab === 'lyrics' && !normalizedQuery && !clipMode && (
+            {isThisEpisodePlaying && player.autoplayBlocked && !player.playing && (
+              <button
+                type="button"
+                className="lp-autoplay-pill"
+                onClick={() => player.resume()}
+              >
+                <Play size={14} fill="currentColor" aria-hidden="true" /> 点一下，从 {timeLabel(displayPosition)} 开始收听
+              </button>
+            )}
+
+            {copiedNotice && (
+              <div className="lp-toast" role="status" aria-live="polite">
+                <Check size={14} aria-hidden="true" /> {copiedNotice}
+              </div>
+            )}
+
+            {!following && activeCueId && mobileTab === 'lyrics' && !normalizedQuery && !clipMode && !player.autoplayBlocked && (
               <button
                 type="button"
                 className="lp-sync-pill"
@@ -928,9 +995,9 @@ export function LyricsPlayer({
                       <button
                         type="button"
                         className="lp-clip-btn lp-clip-btn--primary"
-                        onClick={openVideoStudio}
+                        onClick={() => openVideoStudio(clipRange)}
                       >
-                        <Film size={14} aria-hidden="true" /> 导出视频
+                        <Film size={14} aria-hidden="true" /> 去视频工坊 <ArrowUpRight size={13} aria-hidden="true" />
                       </button>
                     </>
                   )}
@@ -1060,30 +1127,26 @@ export function LyricsPlayer({
               </button>
             </div>
 
-            <span className="lp-dock-status" aria-live="polite">
-              {isThisEpisodePlaying && player.error
-                ? player.error
-                : activeRibbonTopic
-                  ? activeRibbonTopic.title
-                  : cues.length > 0
-                    ? `${cues.length} 句`
+            <div className="lp-dock-right">
+              <button
+                type="button"
+                className="lp-share-now"
+                onClick={() => void shareTimestamp(displayPosition, activeCueIndex >= 0 ? cues[activeCueIndex].text : undefined)}
+                title={`复制当前时点（${timeLabel(displayPosition)}）的直达播放链接`}
+              >
+                <Link2 size={13} aria-hidden="true" /> 分享此刻
+              </button>
+              <span className="lp-dock-status" aria-live="polite">
+                {isThisEpisodePlaying && player.error
+                  ? player.error
+                  : activeRibbonTopic
+                    ? activeRibbonTopic.title
                     : ''}
-            </span>
+              </span>
+            </div>
           </div>
         </footer>
       </div>
-
-      {videoOpen && clipRange && selectedCues.length > 0 && (
-        <QuoteVideoDialog
-          episode={episode}
-          allCues={cues}
-          range={clipRange}
-          tint={activeTint}
-          chapterTitle={selectedChapterTitle}
-          onChangeRange={setClipRange}
-          onClose={closeVideoStudio}
-        />
-      )}
     </dialog>
   )
 }

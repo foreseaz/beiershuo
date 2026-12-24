@@ -7,8 +7,9 @@
  * - cinema:   letterbox 2.35:1 film frame with ambient bokeh, timecode & spotlight center subtitles
  * - vinyl:    slowly spinning vinyl record with show-cover center label & voice-reactive halo
  *
- * Slices the exact audio clip from Xiaoyuzhou's CORS-enabled CDN and encodes MP4 offline via
- * WebCodecs + mp4-muxer (with MediaRecorder fallback).
+ * Supports custom uploaded background images (cover-fit + blur + dim scrim + matte desaturation),
+ * interactive drag-and-drop placement & scaling for podcast logo, title, lyrics, and waveform,
+ * and offline MP4 encoding via WebCodecs + mp4-muxer (with MediaRecorder fallback).
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
@@ -18,6 +19,43 @@ import type { LyricCue } from './transcripts'
 export type VideoAspect = '3:4' | '9:16' | '1:1'
 export type VideoStyle = 'burgundy' | 'nebula' | 'forest' | 'paper' | 'cinema' | 'vinyl'
 export type VideoFont = 'mixed' | 'serif' | 'sans'
+export type StudioLayerId = 'logo' | 'title' | 'lyrics' | 'wave'
+export type LogoShape = 'auto' | 'card' | 'circle' | 'hidden'
+
+export type StudioBgConfig = {
+  image?: HTMLImageElement | null
+  /** Gaussian blur in px (0..24). */
+  blur: number
+  /** Scrim darkness / veil strength (0..0.85). */
+  dim: number
+  /** Matte / desaturation softening (0..1). */
+  matte: number
+}
+
+export type StudioLayout = {
+  logo: { dx: number; dy: number; scale: number; shape: LogoShape }
+  title: { dx: number; dy: number; scale: number; visible: boolean }
+  lyrics: { dx: number; dy: number; scale: number }
+  wave: { dx: number; dy: number; visible: boolean }
+  showWatermark: boolean
+}
+
+export type LayerBox = { x: number; y: number; w: number; h: number }
+export type SceneBoxes = Record<StudioLayerId, LayerBox | null>
+
+export function defaultStudioBg(): StudioBgConfig {
+  return { image: null, blur: 6, dim: 0.42, matte: 0.25 }
+}
+
+export function defaultStudioLayout(showWave = true): StudioLayout {
+  return {
+    logo: { dx: 0, dy: 0, scale: 1, shape: 'auto' },
+    title: { dx: 0, dy: 0, scale: 1, visible: true },
+    lyrics: { dx: 0, dy: 0, scale: 1 },
+    wave: { dx: 0, dy: 0, visible: showWave },
+    showWatermark: true,
+  }
+}
 
 export const VIDEO_STYLES: { id: VideoStyle; label: string; desc: string; swatch: [string, string, string] }[] = [
   { id: 'burgundy', label: '酒红封面', desc: '倾斜封面 · 景深字幕', swatch: ['#4a121c', '#2a080f', '#f6e7d8'] },
@@ -37,6 +75,8 @@ export type QuoteVideoSpec = {
   font: VideoFont
   showWave: boolean
   chapterTitle?: string
+  bg?: StudioBgConfig
+  layout?: StudioLayout
 }
 
 export type VideoResult = {
@@ -134,6 +174,88 @@ function makeGrain(width: number, height: number, light: boolean): HTMLCanvasEle
   return tile
 }
 
+/** Pre-render an uploaded background image with cover-fit, edge-bleed blur, matte desaturation & dim scrim. */
+function buildPreparedBg(
+  image: HTMLImageElement,
+  width: number,
+  height: number,
+  bg: StudioBgConfig,
+  style: VideoStyle,
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')!
+
+  const blurPx = Math.max(0, Math.min(28, bg.blur))
+  const matte = clamp01(bg.matte)
+  const dim = Math.max(0, Math.min(0.88, bg.dim))
+
+  // Overscan bleed so Gaussian blur never pulls transparency into the frame edges
+  const bleed = Math.ceil(blurPx * 2.2) + 4
+  const drawW = width + bleed * 2
+  const drawH = height + bleed * 2
+  const imgRatio = image.naturalWidth / Math.max(1, image.naturalHeight)
+  const boxRatio = drawW / drawH
+  let sx = 0
+  let sy = 0
+  let sw = image.naturalWidth
+  let sh = image.naturalHeight
+  if (imgRatio > boxRatio) {
+    sw = image.naturalHeight * boxRatio
+    sx = (image.naturalWidth - sw) / 2
+  } else {
+    sh = image.naturalWidth / boxRatio
+    sy = (image.naturalHeight - sh) / 2
+  }
+
+  ctx.save()
+  const filters: string[] = []
+  if (blurPx > 0.2) filters.push(`blur(${blurPx.toFixed(1)}px)`)
+  if (matte > 0.01) {
+    const sat = Math.max(0.12, 1 - matte * 0.78)
+    const contrast = 1 - matte * 0.14
+    filters.push(`saturate(${sat.toFixed(2)})`, `contrast(${contrast.toFixed(2)})`)
+  }
+  if (filters.length && 'filter' in ctx) ctx.filter = filters.join(' ')
+  ctx.drawImage(image, sx, sy, sw, sh, -bleed, -bleed, drawW, drawH)
+  ctx.restore()
+
+  // Matte fog veil ("磨灰一点" — gives photographic uploads an editorial, calm film finish)
+  if (matte > 0.01) {
+    ctx.fillStyle = style === 'paper'
+      ? `rgba(244, 236, 222, ${(matte * 0.34).toFixed(3)})`
+      : `rgba(30, 32, 42, ${(matte * 0.26).toFixed(3)})`
+    ctx.fillRect(0, 0, width, height)
+  }
+
+  // Dim / readability scrim tuned to theme polarity
+  if (dim > 0.005) {
+    const scrim = ctx.createLinearGradient(0, 0, 0, height)
+    if (style === 'paper') {
+      scrim.addColorStop(0, `rgba(246, 239, 227, ${(dim * 0.92).toFixed(3)})`)
+      scrim.addColorStop(0.5, `rgba(242, 234, 220, ${(dim * 0.84).toFixed(3)})`)
+      scrim.addColorStop(1, `rgba(236, 226, 208, ${(dim * 0.94).toFixed(3)})`)
+    } else if (style === 'burgundy') {
+      scrim.addColorStop(0, `rgba(38, 10, 16, ${(dim * 0.88).toFixed(3)})`)
+      scrim.addColorStop(0.55, `rgba(28, 7, 12, ${(dim * 0.82).toFixed(3)})`)
+      scrim.addColorStop(1, `rgba(20, 5, 9, ${Math.min(0.94, dim * 1.06).toFixed(3)})`)
+    } else if (style === 'forest') {
+      scrim.addColorStop(0, `rgba(10, 26, 22, ${(dim * 0.88).toFixed(3)})`)
+      scrim.addColorStop(0.55, `rgba(8, 20, 17, ${(dim * 0.82).toFixed(3)})`)
+      scrim.addColorStop(1, `rgba(6, 15, 13, ${Math.min(0.94, dim * 1.06).toFixed(3)})`)
+    } else {
+      scrim.addColorStop(0, `rgba(8, 10, 22, ${(dim * 0.88).toFixed(3)})`)
+      scrim.addColorStop(0.55, `rgba(8, 10, 22, ${(dim * 0.8).toFixed(3)})`)
+      scrim.addColorStop(1, `rgba(6, 8, 18, ${Math.min(0.94, dim * 1.08).toFixed(3)})`)
+    }
+    ctx.fillStyle = scrim
+    ctx.fillRect(0, 0, width, height)
+  }
+
+  return canvas
+}
+
 export type PreparedScene = {
   width: number
   height: number
@@ -152,6 +274,8 @@ export type PreparedScene = {
   fontSize: number
   lyricsLayer: HTMLCanvasElement
   grainTile: HTMLCanvasElement | null
+  preparedBg: HTMLCanvasElement | null
+  layout: StudioLayout
 }
 
 export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedScene> {
@@ -165,15 +289,26 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
   const rawEnd = spec.cues[spec.cues.length - 1].endSec + 0.45
   const durationSec = Math.max(2, Math.min(MAX_CLIP_SEC, rawEnd - rawStart))
 
+  const layout: StudioLayout = spec.layout
+    ? {
+        logo: { ...spec.layout.logo },
+        title: { ...spec.layout.title },
+        lyrics: { ...spec.layout.lyrics },
+        wave: { ...spec.layout.wave },
+        showWatermark: spec.layout.showWatermark,
+      }
+    : defaultStudioLayout(spec.showWave)
+
   const compact = spec.aspect === '1:1'
   const tall = spec.aspect === '9:16'
-  const fontSize = spec.style === 'cinema'
+  const baseFontSize = spec.style === 'cinema'
     ? (tall ? 38 : compact ? 32 : 35)
     : spec.style === 'vinyl'
       ? (tall ? 32 : compact ? 26 : 29)
       : spec.style === 'burgundy' || spec.style === 'forest'
         ? (tall ? 36 : compact ? 28 : 32)
         : (tall ? 36 : compact ? 29 : 33)
+  const fontSize = Math.round(baseFontSize * Math.max(0.72, Math.min(1.38, layout.lyrics.scale)))
 
   const maxTextW = spec.style === 'paper' ? width - 148 : width - 116
   const probe = document.createElement('canvas').getContext('2d')!
@@ -184,8 +319,12 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
   lyricsLayer.width = width
   lyricsLayer.height = height
 
-  const grainTile = spec.style === 'paper' || spec.style === 'cinema'
+  const grainTile = spec.style === 'paper' || spec.style === 'cinema' || Boolean(spec.bg?.image)
     ? makeGrain(width, height, spec.style === 'paper')
+    : null
+
+  const preparedBg = spec.bg?.image
+    ? buildPreparedBg(spec.bg.image, width, height, spec.bg, spec.style)
     : null
 
   return {
@@ -197,7 +336,7 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
     tint: spec.tint,
     style: spec.style,
     font: spec.font,
-    showWave: spec.showWave,
+    showWave: layout.wave.visible,
     episode: spec.episode,
     chapterTitle: spec.chapterTitle,
     cover,
@@ -206,6 +345,8 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
     fontSize,
     lyricsLayer,
     grainTile,
+    preparedBg,
+    layout,
   }
 }
 
@@ -216,13 +357,11 @@ function continuousFocus(cues: LyricCue[], absSec: number): number {
   for (let i = 0; i < cues.length; i += 1) {
     if (absSec >= cues[i].startSec - 0.24) idx = i
   }
-  // Ease smoothly into `idx` over a 0.56s window centered around `cues[idx].startSec - 0.04`
   if (idx > 0) {
     const transStart = cues[idx].startSec - 0.24
     const transDur = 0.56
     if (absSec < transStart + transDur) {
       const t = Math.min(1, Math.max(0, (absSec - transStart) / transDur))
-      // Quintic smootherstep for ultra-silky deceleration
       const ease = t * t * t * (t * (t * 6 - 15) + 10)
       return (idx - 1) + ease
     }
@@ -237,6 +376,135 @@ function clamp01(v: number): number {
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = clamp01((x - edge0) / (edge1 - edge0))
   return t * t * (3 - 2 * t)
+}
+
+/**
+ * Compute interactive bounding boxes for each layer in canvas pixel coordinates (0..W, 0..H),
+ * matching `drawQuoteVideoFrame` so pointer hit-testing, hover frames & drag guides align accurately.
+ */
+export function computeSceneBoxes(scene: PreparedScene, layoutOverride?: StudioLayout): SceneBoxes {
+  const L = layoutOverride ?? scene.layout
+  const W = scene.width
+  const H = scene.height
+  const compact = H <= 760
+  const tall = H > 1050
+  const pad = scene.style === 'paper' ? 64 : scene.style === 'cinema' ? 48 : 54
+
+  const logoScale = Math.max(0.45, Math.min(1.65, L.logo.scale))
+  const logoDx = L.logo.dx * W
+  const logoDy = L.logo.dy * H
+  const titleDx = L.title.dx * W
+  const titleDy = L.title.dy * H
+  const lyrDx = L.lyrics.dx * W
+  const lyrDy = L.lyrics.dy * H
+  const waveDx = L.wave.dx * W
+  const waveDy = L.wave.dy * H
+
+  if (scene.style === 'burgundy' || scene.style === 'forest') {
+    const coverSize = (tall ? 404 : compact ? 210 : 300) * logoScale
+    const coverCx = (compact ? pad + 105 + 6 : W * 0.46) + logoDx
+    const coverCy = (tall ? 290 : compact ? 156 : 216) + logoDy
+    const logoBox: LayerBox | null = L.logo.shape === 'hidden'
+      ? null
+      : { x: coverCx - coverSize / 2, y: coverCy - coverSize / 2, w: coverSize, h: coverSize }
+
+    const baseCoverBottom = (tall ? 290 : compact ? 156 : 216) + (tall ? 202 : compact ? 105 : 150)
+    const titleY = compact ? 86 : baseCoverBottom + (tall ? 48 : 28)
+    const titleX = compact ? pad + 246 : pad
+    const titleW = compact ? W - titleX - pad : W - pad * 2
+    const titleH = compact ? 148 : (tall ? 132 : 110)
+    const titleBox: LayerBox | null = L.title.visible
+      ? { x: titleX + titleDx, y: titleY + titleDy, w: titleW, h: titleH }
+      : null
+
+    const stageTop = (compact ? 314 : baseCoverBottom + (tall ? 194 : 150)) + lyrDy
+    const stageBottom = H - (L.wave.visible ? 124 : 76) + lyrDy
+    const lyricsBox: LayerBox = { x: pad - 10 + lyrDx, y: stageTop, w: W - pad * 2 + 20, h: Math.max(120, stageBottom - stageTop) }
+
+    const waveBox: LayerBox | null = L.wave.visible
+      ? { x: W * 0.22 + waveDx, y: H - 108 + waveDy, w: W * 0.56, h: 52 }
+      : null
+
+    return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
+  }
+
+  if (scene.style === 'vinyl') {
+    const discR = (tall ? 195 : compact ? 132 : 165) * logoScale
+    const cx = W / 2 + logoDx
+    const cy = (tall ? 370 : compact ? 226 : 285) + logoDy
+    const logoBox: LayerBox | null = L.logo.shape === 'hidden'
+      ? null
+      : { x: cx - discR, y: cy - discR, w: discR * 2, h: discR * 2 }
+    const titleBox: LayerBox | null = L.title.visible
+      ? { x: pad + titleDx, y: (tall ? 78 : compact ? 30 : 48) + titleDy, w: W - pad * 2, h: 42 }
+      : null
+    const baseDiscBottom = (tall ? 370 + 195 : compact ? 226 + 132 : 285 + 165)
+    const stageTop = baseDiscBottom + 28 + lyrDy
+    const stageBottom = H - (tall ? 184 : 148) + lyrDy
+    const lyricsBox: LayerBox = { x: pad + lyrDx, y: stageTop, w: W - pad * 2, h: Math.max(120, stageBottom - stageTop) }
+    const waveBox: LayerBox | null = L.wave.visible
+      ? { x: pad + waveDx, y: H - 118 + waveDy, w: W - pad * 2, h: 32 }
+      : null
+    return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
+  }
+
+  if (scene.style === 'cinema') {
+    const barH = tall ? 118 : compact ? 72 : 84
+    const logoSize = 44 * logoScale
+    const logoX = pad + logoDx
+    const logoY = (barH - logoSize) / 2 + logoDy
+    const logoBox: LayerBox | null = L.logo.shape === 'hidden'
+      ? null
+      : { x: logoX, y: logoY, w: logoSize, h: logoSize }
+    const titleBox: LayerBox | null = L.title.visible
+      ? { x: pad + 56 + titleDx, y: barH / 2 - 20 + titleDy, w: W - pad * 2 - 64, h: 40 }
+      : null
+    const midY = H * 0.51 + lyrDy
+    const lyricsBox: LayerBox = { x: pad + lyrDx, y: midY - 120, w: W - pad * 2, h: 240 }
+    const waveBox: LayerBox | null = L.wave.visible
+      ? { x: W * 0.3 + waveDx, y: midY + 95 + waveDy, w: W * 0.4, h: 36 }
+      : null
+    return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
+  }
+
+  if (scene.style === 'paper') {
+    const topY = tall ? 96 : compact ? 70 : 78
+    const logoSize = 44 * logoScale
+    const logoX = pad + logoDx
+    const logoY = topY - 32 + logoDy
+    const logoBox: LayerBox | null = L.logo.shape === 'hidden'
+      ? null
+      : { x: logoX, y: logoY, w: logoSize, h: logoSize }
+    const titleBox: LayerBox | null = L.title.visible
+      ? { x: pad + (L.logo.shape === 'hidden' ? 0 : 56) + titleDx, y: topY - 26 + titleDy, w: W - pad * 2 - 110, h: 36 }
+      : null
+    const stageTop = topY + 42 + lyrDy
+    const stageBottom = H - (L.wave.visible ? (tall ? 240 : 198) : 146) + lyrDy
+    const lyricsBox: LayerBox = { x: pad + lyrDx, y: stageTop, w: W - pad * 2, h: Math.max(120, stageBottom - stageTop) }
+    const waveBox: LayerBox | null = L.wave.visible
+      ? { x: W * 0.22 + waveDx, y: stageBottom + 14 + waveDy, w: W * 0.56, h: 46 }
+      : null
+    return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
+  }
+
+  // nebula (default)
+  const topY = tall ? 92 : compact ? 48 : 66
+  const logoSize = 52 * logoScale
+  const logoX = 56 + logoDx
+  const logoY = topY + logoDy
+  const logoBox: LayerBox | null = L.logo.shape === 'hidden'
+    ? null
+    : { x: logoX, y: logoY, w: logoSize, h: logoSize }
+  const titleBox: LayerBox | null = L.title.visible
+    ? { x: 56 + 66 + titleDx, y: topY + titleDy, w: W - 180, h: 52 }
+    : null
+  const stageTop = topY + 76 + lyrDy
+  const stageBottom = H - (L.wave.visible ? (tall ? 236 : 196) : 148) + lyrDy
+  const lyricsBox: LayerBox = { x: 56 + lyrDx, y: stageTop, w: W - 112, h: Math.max(120, stageBottom - stageTop) }
+  const waveBox: LayerBox | null = L.wave.visible
+    ? { x: W * 0.22 + waveDx, y: stageBottom + 14 + waveDy, w: W * 0.56, h: 46 }
+    : null
+  return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
 }
 
 /**
@@ -283,7 +551,6 @@ function paintScrollingLyrics(
     accY += blockHeights[i]
   }
 
-  // Continuously interpolate scroll anchor Y between neighboring block centers
   const lo = Math.max(0, Math.min(cues.length - 1, Math.floor(focusPos)))
   const hi = Math.max(0, Math.min(cues.length - 1, Math.ceil(focusPos)))
   const frac = focusPos - lo
@@ -302,27 +569,19 @@ function paintScrollingLyrics(
       const signedD = i - focusPos
       const absD = Math.abs(signedD)
       const activeStrength = 1 - smoothstep(0, 1.0, absD)
-
-      // Continuous sub-pixel scale (never rounds font size -> zero kerning pop!)
       const scale = 0.90 + 0.10 * (1 - smoothstep(0, 1.25, absD))
 
-      // Continuous opacity curve: bright active -> soft neighbor -> gentle distant fade
       let alpha: number
       if (signedD < 0) {
-        // Past lines drifting upward
         const nearPast = 1 - (1 - pastAlpha) * smoothstep(0, 1.0, absD)
         alpha = nearPast * (1 - 0.65 * smoothstep(1.1, 2.5, absD))
       } else {
-        // Upcoming lines approaching into focus
         const nearFuture = 1 - (1 - futureAlpha) * smoothstep(0, 1.0, absD)
         const farMix = smoothstep(1.0, 2.2, absD)
         alpha = nearFuture * (1 - farMix) + farAlpha * farMix
       }
 
-      // Continuous depth-of-field blur (0px while in focus -> smooth ramp up to 3.8px)
       const blurPx = blurDistant ? smoothstep(0.55, 2.4, absD) * 3.8 : 0
-
-      // Slight vertical parallax lift when entering focus
       const centerAnchorY = cursorY + blockH / 2
 
       lctx.save()
@@ -359,7 +618,6 @@ function paintScrollingLyrics(
     cursorY += blockHeights[i]
   }
 
-  // Seamless alpha feather at top and bottom of the lyrics stage
   lctx.save()
   lctx.globalCompositeOperation = 'destination-in'
   const mask = lctx.createLinearGradient(0, stageTop, 0, stageBottom)
@@ -378,7 +636,7 @@ function paintScrollingLyrics(
 
 function drawWaveform(
   ctx: CanvasRenderingContext2D,
-  W: number,
+  centerX: number,
   waveY: number,
   elapsed: number,
   level: number,
@@ -390,7 +648,7 @@ function drawWaveform(
   const barGap = 8
   const barW = 4
   const totalWaveW = bars * barW + (bars - 1) * barGap
-  const waveX = (W - totalWaveW) / 2
+  const waveX = centerX - totalWaveW / 2
   for (let i = 0; i < bars; i += 1) {
     const centerWeight = 1 - Math.abs((i / (bars - 1)) * 2 - 1) * 0.72
     const ripple = 0.45 + 0.55 * Math.abs(Math.sin(elapsed * 5.2 + i * 0.55))
@@ -402,29 +660,65 @@ function drawWaveform(
   }
 }
 
-function drawCoverCircle(ctx: CanvasRenderingContext2D, cover: HTMLImageElement | null, x: number, y: number, size: number, ringColor: string) {
+function drawPodcastLogo(
+  ctx: CanvasRenderingContext2D,
+  cover: HTMLImageElement | null,
+  cx: number,
+  cy: number,
+  size: number,
+  shape: 'card' | 'circle',
+  opts: { tilt?: number; ringColor?: string; cardBg?: string },
+) {
   if (!cover) return
+  if (shape === 'circle') {
+    const r = size / 2
+    ctx.save()
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.34)'
+    ctx.shadowBlur = Math.min(28, size * 0.25)
+    ctx.shadowOffsetY = Math.min(10, size * 0.08)
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, 0, Math.PI * 2)
+    ctx.fillStyle = opts.cardBg ?? '#14172b'
+    ctx.fill()
+    ctx.shadowColor = 'transparent'
+    ctx.clip()
+    ctx.drawImage(cover, cx - r, cy - r, size, size)
+    ctx.restore()
+    ctx.strokeStyle = opts.ringColor ?? 'rgba(248, 242, 230, 0.38)'
+    ctx.lineWidth = Math.max(1.5, size * 0.025)
+    ctx.beginPath()
+    ctx.arc(cx, cy, r + 1, 0, Math.PI * 2)
+    ctx.stroke()
+    return
+  }
+
+  // Rounded card (optionally tilted)
   ctx.save()
+  ctx.translate(cx, cy)
+  if (opts.tilt) ctx.rotate(opts.tilt)
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.46)'
+  ctx.shadowBlur = Math.min(44, size * 0.16)
+  ctx.shadowOffsetY = Math.min(18, size * 0.07)
+  const r = Math.max(10, size * 0.075)
   ctx.beginPath()
-  ctx.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2)
+  ctx.roundRect(-size / 2, -size / 2, size, size, r)
+  ctx.fillStyle = opts.cardBg ?? '#14172b'
+  ctx.fill()
+  ctx.shadowColor = 'transparent'
   ctx.clip()
-  ctx.drawImage(cover, x, y, size, size)
-  ctx.restore()
-  ctx.strokeStyle = ringColor
-  ctx.lineWidth = 1.5
+  ctx.drawImage(cover, -size / 2, -size / 2, size, size)
+  ctx.strokeStyle = opts.ringColor ?? 'rgba(255, 255, 255, 0.16)'
+  ctx.lineWidth = 2
   ctx.beginPath()
-  ctx.arc(x + size / 2, y + size / 2, size / 2 + 1, 0, Math.PI * 2)
+  ctx.roundRect(-size / 2 + 1, -size / 2 + 1, size - 2, size - 2, r)
   ctx.stroke()
+  ctx.restore()
 }
 
-/**
- * Tilted podcast-cover editorial style (inspired by Xiaohongshu / Xiaoyuzhou video cards):
- * rich monochrome velvet backdrop, subtle dot-grid pattern behind a gently tilted rounded cover card,
- * serif episode title, crisp live timecode, and depth-of-field blurred scrolling lyrics below.
- */
 function drawEditorialCover(
   ctx: CanvasRenderingContext2D,
   scene: PreparedScene,
+  L: StudioLayout,
   elapsed: number,
   level: number,
   palette: { bgTop: string; bgMid: string; bgBot: string; dot: string; accent: string; title: string; active: string; muted: string; far: string },
@@ -436,106 +730,112 @@ function drawEditorialCover(
   const compact = H <= 760
   const tall = H > 1050
 
-  // 1. Rich velvet gradient backdrop
-  const bg = ctx.createLinearGradient(0, 0, 0, H)
-  bg.addColorStop(0, palette.bgTop)
-  bg.addColorStop(0.5, palette.bgMid)
-  bg.addColorStop(1, palette.bgBot)
-  ctx.fillStyle = bg
-  ctx.fillRect(0, 0, W, H)
+  // 1. Custom uploaded photo or velvet gradient backdrop
+  if (scene.preparedBg) {
+    ctx.drawImage(scene.preparedBg, 0, 0)
+  } else {
+    const bg = ctx.createLinearGradient(0, 0, 0, H)
+    bg.addColorStop(0, palette.bgTop)
+    bg.addColorStop(0.5, palette.bgMid)
+    bg.addColorStop(1, palette.bgBot)
+    ctx.fillStyle = bg
+    ctx.fillRect(0, 0, W, H)
+  }
 
-  // Subtle ambient glow behind the cover card
-  const coverSize = tall ? 404 : compact ? 210 : 300
-  const coverCx = compact ? pad + coverSize / 2 + 6 : W * 0.46
-  const coverCy = tall ? 290 : compact ? 156 : 216
-  const aura = ctx.createRadialGradient(coverCx, coverCy, coverSize * 0.2, coverCx, coverCy, coverSize * (1.1 + level * 0.14))
-  aura.addColorStop(0, `${palette.accent}24`)
-  aura.addColorStop(1, 'rgba(0,0,0,0)')
-  ctx.fillStyle = aura
-  ctx.fillRect(0, 0, W, H * 0.65)
+  const logoScale = Math.max(0.45, Math.min(1.65, L.logo.scale))
+  const coverSize = (tall ? 404 : compact ? 210 : 300) * logoScale
+  const coverCx = (compact ? pad + 105 + 6 : W * 0.46) + L.logo.dx * W
+  const coverCy = (tall ? 290 : compact ? 156 : 216) + L.logo.dy * H
 
-  // 2. Subtle architectural dot grid in the upper region
-  ctx.fillStyle = palette.dot
-  const dotStep = 28
-  const dotLimitY = compact ? 290 : coverCy + coverSize * 0.56
-  for (let y = 24; y < dotLimitY; y += dotStep) {
-    for (let x = 24; x < W - 20; x += dotStep) {
-      ctx.beginPath()
-      ctx.arc(x, y, 2, 0, Math.PI * 2)
-      ctx.fill()
+  if (!scene.preparedBg) {
+    const aura = ctx.createRadialGradient(coverCx, coverCy, coverSize * 0.2, coverCx, coverCy, coverSize * (1.1 + level * 0.14))
+    aura.addColorStop(0, `${palette.accent}24`)
+    aura.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = aura
+    ctx.fillRect(0, 0, W, H * 0.65)
+
+    ctx.fillStyle = palette.dot
+    const dotStep = 28
+    const dotLimitY = compact ? 290 : (tall ? 290 : 216) + (tall ? 404 : 300) * 0.56
+    for (let y = 24; y < dotLimitY; y += dotStep) {
+      for (let x = 24; x < W - 20; x += dotStep) {
+        ctx.beginPath()
+        ctx.arc(x, y, 2, 0, Math.PI * 2)
+        ctx.fill()
+      }
     }
   }
 
-  // 3. Tilted podcast cover card with soft elevation & subtle breathing sway
-  const tilt = -0.058 + Math.sin(elapsed * 0.45) * 0.008
-  ctx.save()
-  ctx.translate(coverCx, coverCy)
-  ctx.rotate(tilt)
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.46)'
-  ctx.shadowBlur = 42
-  ctx.shadowOffsetY = 18
-  const r = 22
-  ctx.beginPath()
-  ctx.roundRect(-coverSize / 2, -coverSize / 2, coverSize, coverSize, r)
-  ctx.fillStyle = palette.bgBot
-  ctx.fill()
-  ctx.shadowColor = 'transparent'
-  ctx.clip()
-  if (scene.cover) {
-    ctx.drawImage(scene.cover, -coverSize / 2, -coverSize / 2, coverSize, coverSize)
+  // 2. Podcast Logo / Cover card (draggable + shape/scale customizable)
+  if (L.logo.shape !== 'hidden') {
+    const tilt = -0.058 + Math.sin(elapsed * 0.45) * 0.008
+    drawPodcastLogo(ctx, scene.cover, coverCx, coverCy, coverSize, L.logo.shape === 'circle' ? 'circle' : 'card', {
+      tilt: L.logo.shape === 'circle' ? 0 : tilt,
+      cardBg: palette.bgBot,
+      ringColor: 'rgba(255, 255, 255, 0.18)',
+    })
   }
-  // Soft inner vignette + subtle border sheen
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)'
-  ctx.lineWidth = 2
-  ctx.beginPath()
-  ctx.roundRect(-coverSize / 2 + 1, -coverSize / 2 + 1, coverSize - 2, coverSize - 2, r)
-  ctx.stroke()
-  ctx.restore()
 
-  // 4. Episode title + live running timecode
-  ctx.textBaseline = 'alphabetic'
-  ctx.textAlign = 'left'
-  const titleFont = titleFontFamily(scene.font)
-  let timeY: number
-  if (compact) {
-    const tx = pad + coverSize + 36
-    const tw = W - tx - pad
-    ctx.font = `600 26px ${titleFont}`
+  // 3. Episode title + live running timecode (draggable + scalable)
+  const baseCoverBottom = (tall ? 290 : compact ? 156 : 216) + (tall ? 202 : compact ? 105 : 150)
+  const titleDx = L.title.dx * W
+  const titleDy = L.title.dy * H
+  const titleScale = Math.max(0.7, Math.min(1.4, L.title.scale))
+
+  if (L.title.visible) {
+    ctx.save()
+    ctx.textBaseline = 'alphabetic'
+    ctx.textAlign = 'left'
+    const titleFont = titleFontFamily(scene.font)
+    let timeY: number
+    let timeX: number
+    if (compact) {
+      const tx = pad + 246 + titleDx
+      const tw = W - (pad + 246) - pad
+      const fs = Math.round(26 * titleScale)
+      ctx.font = `600 ${fs}px ${titleFont}`
+      ctx.fillStyle = palette.title
+      const epTitleLines = wrapLine(ctx, `${shortTitle(scene.episode)}`, tw, 3)
+      epTitleLines.forEach((line, idx) => ctx.fillText(line, tx, 114 + titleDy + idx * Math.round(fs * 1.44)))
+      ctx.font = `400 ${Math.round(18 * titleScale)}px ${SERIF}`
+      ctx.fillStyle = palette.muted
+      ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, 114 + titleDy + epTitleLines.length * Math.round(fs * 1.44) + 8)
+      timeX = pad + titleDx
+      timeY = 296 + titleDy
+    } else {
+      const fs = Math.round((tall ? 30 : 26) * titleScale)
+      const lh = Math.round(fs * 1.46)
+      const titleY = baseCoverBottom + (tall ? 78 : 54) + titleDy
+      ctx.font = `600 ${fs}px ${titleFont}`
+      ctx.fillStyle = palette.title
+      const fullTitle = `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`
+      const titleLines = wrapLine(ctx, fullTitle, W - pad * 2, 2)
+      titleLines.forEach((line, idx) => ctx.fillText(line, pad + titleDx, titleY + idx * lh))
+      timeX = pad + titleDx
+      timeY = titleY + titleLines.length * lh + (tall ? 28 : 18)
+    }
+
+    const curText = timeLabel(absSec)
+    const totalText = ` / ${timeLabel(scene.episode.durationSec)}`
+    ctx.font = `600 ${Math.round(20 * titleScale)}px ${SANS}`
     ctx.fillStyle = palette.title
-    const epTitleLines = wrapLine(ctx, `${shortTitle(scene.episode)}`, tw, 3)
-    epTitleLines.forEach((line, idx) => ctx.fillText(line, tx, 114 + idx * 38))
-    ctx.font = `400 18px ${SERIF}`
+    ctx.fillText(curText, timeX, timeY)
+    const curW = ctx.measureText(curText).width
+    ctx.font = `400 ${Math.round(19 * titleScale)}px ${SANS}`
     ctx.fillStyle = palette.muted
-    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, 114 + epTitleLines.length * 38 + 8)
-    timeY = 296
-  } else {
-    const titleY = coverCy + coverSize * 0.5 + (tall ? 78 : 54)
-    ctx.font = `600 ${tall ? 30 : 26}px ${titleFont}`
-    ctx.fillStyle = palette.title
-    const fullTitle = `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`
-    const titleLines = wrapLine(ctx, fullTitle, W - pad * 2, 2)
-    titleLines.forEach((line, idx) => ctx.fillText(line, pad, titleY + idx * (tall ? 44 : 38)))
-    timeY = titleY + titleLines.length * (tall ? 44 : 38) + (tall ? 32 : 20)
+    ctx.fillText(totalText, timeX + curW, timeY)
+    ctx.restore()
   }
 
-  // Live timecode `47:18 / 59:49`
-  const curText = timeLabel(absSec)
-  const totalText = ` / ${timeLabel(scene.episode.durationSec)}`
-  ctx.font = `600 20px ${SANS}`
-  ctx.fillStyle = palette.title
-  ctx.fillText(curText, pad, timeY)
-  const curW = ctx.measureText(curText).width
-  ctx.font = `400 19px ${SANS}`
-  ctx.fillStyle = palette.muted
-  ctx.fillText(totalText, pad + curW, timeY)
-
-  // 5. Scrolling lyrics with silky continuous depth-of-field transitions!
-  const stageTop = timeY + 18
-  const stageBottom = H - (scene.showWave ? 124 : 76)
+  // 4. Scrolling lyrics (draggable)
+  const lyrDx = L.lyrics.dx * W
+  const lyrDy = L.lyrics.dy * H
+  const stageTop = (compact ? 314 : baseCoverBottom + (tall ? 194 : 150)) + lyrDy
+  const stageBottom = H - (L.wave.visible ? 124 : 76) + lyrDy
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
     stageBottom,
-    x: pad,
+    x: pad + lyrDx,
     focusRatio: 0.24,
     blurDistant: true,
     activeColor: palette.active,
@@ -544,60 +844,67 @@ function drawEditorialCover(
     farAlpha: 0.2,
   })
 
-  // Optional delicate waveform + footer watermark
-  if (scene.showWave) {
-    drawWaveform(ctx, W, H - 82, elapsed, level, progress, palette.accent, `${palette.accent}33`, 26)
+  // 5. Optional waveform + progress bar + watermark
+  if (L.wave.visible) {
+    drawWaveform(ctx, W / 2 + L.wave.dx * W, H - 82 + L.wave.dy * H, elapsed, level, progress, palette.accent, `${palette.accent}33`, 26)
   }
   ctx.fillStyle = `${palette.accent}24`
   ctx.fillRect(pad, H - 42, W - pad * 2, 2)
   ctx.fillStyle = palette.accent
   ctx.fillRect(pad, H - 42, (W - pad * 2) * progress, 2)
 
-  ctx.font = `400 13.5px ${SANS}`
-  ctx.fillStyle = palette.muted
-  ctx.textAlign = 'right'
-  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W - pad, H - 18)
-  ctx.textAlign = 'left'
+  if (L.showWatermark) {
+    ctx.font = `400 13.5px ${SANS}`
+    ctx.fillStyle = palette.muted
+    ctx.textAlign = 'right'
+    ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W - pad, H - 18)
+    ctx.textAlign = 'left'
+  }
 }
 
-function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: StudioLayout, elapsed: number, level: number) {
   const { width: W, height: H, tint, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
 
-  const sky = ctx.createLinearGradient(0, 0, 0, H)
-  sky.addColorStop(0, '#080b1f')
-  sky.addColorStop(0.52, '#101536')
-  sky.addColorStop(1, '#141a3f')
-  ctx.fillStyle = sky
-  ctx.fillRect(0, 0, W, H)
+  if (scene.preparedBg) {
+    ctx.drawImage(scene.preparedBg, 0, 0)
+  } else {
+    const sky = ctx.createLinearGradient(0, 0, 0, H)
+    sky.addColorStop(0, '#080b1f')
+    sky.addColorStop(0.52, '#101536')
+    sky.addColorStop(1, '#141a3f')
+    ctx.fillStyle = sky
+    ctx.fillRect(0, 0, W, H)
 
-  const breath = 1 + Math.sin(elapsed * 0.9) * 0.06 + level * 0.14
-  const gx1 = W * (0.76 + Math.sin(elapsed * 0.25) * 0.05)
-  const gy1 = H * (0.2 + Math.cos(elapsed * 0.22) * 0.04)
-  const g1 = ctx.createRadialGradient(gx1, gy1, 0, gx1, gy1, W * 0.7 * breath)
-  g1.addColorStop(0, `${tint}46`)
-  g1.addColorStop(0.5, `${tint}16`)
-  g1.addColorStop(1, `${tint}00`)
-  ctx.fillStyle = g1
-  ctx.fillRect(0, 0, W, H)
+    const breath = 1 + Math.sin(elapsed * 0.9) * 0.06 + level * 0.14
+    const gx1 = W * (0.76 + Math.sin(elapsed * 0.25) * 0.05)
+    const gy1 = H * (0.2 + Math.cos(elapsed * 0.22) * 0.04)
+    const g1 = ctx.createRadialGradient(gx1, gy1, 0, gx1, gy1, W * 0.7 * breath)
+    g1.addColorStop(0, `${tint}46`)
+    g1.addColorStop(0.5, `${tint}16`)
+    g1.addColorStop(1, `${tint}00`)
+    ctx.fillStyle = g1
+    ctx.fillRect(0, 0, W, H)
 
-  const gx2 = W * (0.22 + Math.cos(elapsed * 0.2) * 0.05)
-  const gy2 = H * (0.74 + Math.sin(elapsed * 0.18) * 0.04)
-  const g2 = ctx.createRadialGradient(gx2, gy2, 0, gx2, gy2, W * 0.64 * breath)
-  g2.addColorStop(0, `${tint}2c`)
-  g2.addColorStop(0.55, 'rgba(74, 90, 166, 0.14)')
-  g2.addColorStop(1, 'rgba(74, 90, 166, 0)')
-  ctx.fillStyle = g2
-  ctx.fillRect(0, 0, W, H)
+    const gx2 = W * (0.22 + Math.cos(elapsed * 0.2) * 0.05)
+    const gy2 = H * (0.74 + Math.sin(elapsed * 0.18) * 0.04)
+    const g2 = ctx.createRadialGradient(gx2, gy2, 0, gx2, gy2, W * 0.64 * breath)
+    g2.addColorStop(0, `${tint}2c`)
+    g2.addColorStop(0.55, 'rgba(74, 90, 166, 0.14)')
+    g2.addColorStop(1, 'rgba(74, 90, 166, 0)')
+    ctx.fillStyle = g2
+    ctx.fillRect(0, 0, W, H)
+  }
 
   for (const star of scene.stars) {
     const sx = ((star.x + elapsed * star.speed * 0.28) % 1) * W
     const sy = ((star.y - elapsed * star.speed * 0.18 + 10) % 1) * H
     const twinkle = 0.55 + 0.45 * Math.sin(elapsed * 1.9 + star.phase)
+    const starAlpha = star.alpha * twinkle * (scene.preparedBg ? 0.45 : 1)
     ctx.fillStyle = star.warm
-      ? `rgba(255, 220, 178, ${(star.alpha * twinkle).toFixed(3)})`
-      : `rgba(205, 214, 255, ${(star.alpha * twinkle).toFixed(3)})`
+      ? `rgba(255, 220, 178, ${starAlpha.toFixed(3)})`
+      : `rgba(205, 214, 255, ${starAlpha.toFixed(3)})`
     ctx.beginPath()
     ctx.arc(sx, sy, star.r, 0, Math.PI * 2)
     ctx.fill()
@@ -605,22 +912,35 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
 
   const pad = 56
   const topY = H > 1000 ? 92 : H <= 760 ? 48 : 66
-  drawCoverCircle(ctx, scene.cover, pad, topY, 48, 'rgba(248, 242, 230, 0.35)')
-  ctx.textBaseline = 'alphabetic'
-  ctx.textAlign = 'left'
-  ctx.font = `600 22px ${titleFontFamily(scene.font)}`
-  ctx.fillStyle = '#f8f2e6'
-  ctx.fillText('次要人生 · 贝儿说', pad + 64, topY + 22)
-  ctx.font = `400 16px ${SANS}`
-  ctx.fillStyle = 'rgba(217, 205, 184, 0.68)'
-  ctx.fillText(`${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, pad + 64, topY + 44)
+  const logoSize = 52 * Math.max(0.45, Math.min(1.65, L.logo.scale))
+  if (L.logo.shape !== 'hidden') {
+    const lx = pad + L.logo.dx * W + logoSize / 2
+    const ly = topY + L.logo.dy * H + logoSize / 2
+    drawPodcastLogo(ctx, scene.cover, lx, ly, logoSize, L.logo.shape === 'card' ? 'card' : 'circle', {
+      ringColor: 'rgba(248, 242, 230, 0.38)',
+    })
+  }
 
-  const stageTop = topY + 76
-  const stageBottom = H - (scene.showWave ? (H > 1000 ? 236 : 196) : 148)
+  if (L.title.visible) {
+    const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
+    const tx = pad + 66 + L.title.dx * W
+    const ty = topY + L.title.dy * H
+    ctx.textBaseline = 'alphabetic'
+    ctx.textAlign = 'left'
+    ctx.font = `600 ${Math.round(22 * tScale)}px ${titleFontFamily(scene.font)}`
+    ctx.fillStyle = '#f8f2e6'
+    ctx.fillText('次要人生 · 贝儿说', tx, ty + Math.round(22 * tScale))
+    ctx.font = `400 ${Math.round(16 * tScale)}px ${SANS}`
+    ctx.fillStyle = 'rgba(217, 205, 184, 0.72)'
+    ctx.fillText(`${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, tx, ty + Math.round(44 * tScale))
+  }
+
+  const stageTop = topY + 76 + L.lyrics.dy * H
+  const stageBottom = H - (L.wave.visible ? (H > 1000 ? 236 : 196) : 148) + L.lyrics.dy * H
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
     stageBottom,
-    x: pad + 8,
+    x: pad + 8 + L.lyrics.dx * W,
     blurDistant: true,
     activeColor: '#f8f2e6',
     pastAlpha: 0.32,
@@ -629,8 +949,8 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
     activeShadow: `${tint}88`,
   })
 
-  if (scene.showWave) {
-    drawWaveform(ctx, W, stageBottom + 36, elapsed, level, progress, tint, 'rgba(241, 227, 200, 0.26)')
+  if (L.wave.visible) {
+    drawWaveform(ctx, W / 2 + L.wave.dx * W, stageBottom + 36 + L.wave.dy * H, elapsed, level, progress, tint, 'rgba(241, 227, 200, 0.26)')
   }
 
   const footY = H - 86
@@ -643,24 +963,30 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
   ctx.fillStyle = 'rgba(248, 242, 230, 0.88)'
   ctx.fillText(wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? '', pad, footY)
 
-  ctx.font = `400 15px ${SANS}`
-  ctx.fillStyle = 'rgba(217, 205, 184, 0.54)'
-  const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : 'beiershuo.chenxi.dev'
-  ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 26)
+  if (L.showWatermark) {
+    ctx.font = `400 15px ${SANS}`
+    ctx.fillStyle = 'rgba(217, 205, 184, 0.54)'
+    const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : 'beiershuo.chenxi.dev'
+    ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 26)
+  }
 }
 
-function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: StudioLayout, elapsed: number, level: number) {
   const { width: W, height: H, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
   const seal = '#b44838'
 
-  const bg = ctx.createLinearGradient(0, 0, W, H)
-  bg.addColorStop(0, '#f7f1e5')
-  bg.addColorStop(0.55, '#f2eadc')
-  bg.addColorStop(1, '#eae0ce')
-  ctx.fillStyle = bg
-  ctx.fillRect(0, 0, W, H)
+  if (scene.preparedBg) {
+    ctx.drawImage(scene.preparedBg, 0, 0)
+  } else {
+    const bg = ctx.createLinearGradient(0, 0, W, H)
+    bg.addColorStop(0, '#f7f1e5')
+    bg.addColorStop(0.55, '#f2eadc')
+    bg.addColorStop(1, '#eae0ce')
+    ctx.fillStyle = bg
+    ctx.fillRect(0, 0, W, H)
+  }
 
   if (scene.grainTile) {
     const pat = ctx.createPattern(scene.grainTile, 'repeat')
@@ -677,17 +1003,33 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
 
   const pad = 64
   const topY = H > 1000 ? 96 : H <= 760 ? 70 : 78
-  ctx.textBaseline = 'alphabetic'
-  ctx.textAlign = 'left'
-  ctx.font = `400 18px ${SERIF}`
-  ctx.fillStyle = 'rgba(38, 33, 27, 0.55)'
-  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, pad, topY)
+  const logoSize = 44 * Math.max(0.45, Math.min(1.65, L.logo.scale))
 
-  ctx.font = `400 16px ${SANS}`
-  ctx.textAlign = 'right'
-  ctx.fillStyle = 'rgba(38, 33, 27, 0.45)'
-  ctx.fillText(timeLabel(absSec), W - pad - 42, topY)
-  ctx.textAlign = 'left'
+  if (L.logo.shape !== 'hidden') {
+    const lx = pad + L.logo.dx * W + logoSize / 2
+    const ly = topY - 32 + L.logo.dy * H + logoSize / 2
+    drawPodcastLogo(ctx, scene.cover, lx, ly, logoSize, L.logo.shape === 'card' ? 'card' : 'circle', {
+      ringColor: 'rgba(38, 33, 27, 0.22)',
+      cardBg: '#f5efe4',
+    })
+  }
+
+  if (L.title.visible) {
+    const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
+    const tx = pad + (L.logo.shape === 'hidden' ? 0 : 56) + L.title.dx * W
+    const ty = topY + L.title.dy * H
+    ctx.textBaseline = 'alphabetic'
+    ctx.textAlign = 'left'
+    ctx.font = `400 ${Math.round(18 * tScale)}px ${SERIF}`
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.64)'
+    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, ty)
+
+    ctx.font = `400 ${Math.round(16 * tScale)}px ${SANS}`
+    ctx.textAlign = 'right'
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.48)'
+    ctx.fillText(timeLabel(absSec), W - pad - 42 + L.title.dx * W, ty)
+    ctx.textAlign = 'left'
+  }
 
   const sealSize = 28
   const sx = W - pad - sealSize
@@ -706,14 +1048,14 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
 
   ctx.font = `600 108px ${SERIF}`
   ctx.fillStyle = 'rgba(180, 72, 56, 0.11)'
-  ctx.fillText('“', pad - 14, topY + 118)
+  ctx.fillText('“', pad - 14 + L.lyrics.dx * W, topY + 118 + L.lyrics.dy * H)
 
-  const stageTop = topY + 42
-  const stageBottom = H - (scene.showWave ? (H > 1000 ? 240 : 198) : 146)
+  const stageTop = topY + 42 + L.lyrics.dy * H
+  const stageBottom = H - (L.wave.visible ? (H > 1000 ? 240 : 198) : 146) + L.lyrics.dy * H
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
     stageBottom,
-    x: pad + 18,
+    x: pad + 18 + L.lyrics.dx * W,
     activeColor: '#1e1a16',
     pastAlpha: 0.26,
     futureAlpha: 0.42,
@@ -721,8 +1063,8 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
     activeBarColor: seal,
   })
 
-  if (scene.showWave) {
-    drawWaveform(ctx, W, stageBottom + 36, elapsed, level, progress, seal, 'rgba(38, 33, 27, 0.16)', 26)
+  if (L.wave.visible) {
+    drawWaveform(ctx, W / 2 + L.wave.dx * W, stageBottom + 36 + L.wave.dy * H, elapsed, level, progress, seal, 'rgba(38, 33, 27, 0.16)', 26)
   }
 
   const footY = H - 86
@@ -735,29 +1077,35 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
   ctx.fillStyle = '#25201b'
   ctx.fillText(wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? '', pad, footY)
 
-  ctx.font = `400 14.5px ${SANS}`
-  ctx.fillStyle = 'rgba(38, 33, 27, 0.5)'
-  const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : '贝儿说 · beiershuo.chenxi.dev'
-  ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 24)
+  if (L.showWatermark) {
+    ctx.font = `400 14.5px ${SANS}`
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.5)'
+    const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : '贝儿说 · beiershuo.chenxi.dev'
+    ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 24)
+  }
 }
 
-function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: StudioLayout, elapsed: number, level: number) {
   const { width: W, height: H, tint, cues, wrapped, fontSize, font, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
 
-  ctx.fillStyle = '#07080d'
-  ctx.fillRect(0, 0, W, H)
+  if (scene.preparedBg) {
+    ctx.drawImage(scene.preparedBg, 0, 0)
+  } else {
+    ctx.fillStyle = '#07080d'
+    ctx.fillRect(0, 0, W, H)
 
-  const breath = 1 + Math.sin(elapsed * 0.7) * 0.08 + level * 0.18
-  const bx = W * (0.5 + Math.sin(elapsed * 0.28) * 0.14)
-  const by = H * (0.42 + Math.cos(elapsed * 0.22) * 0.06)
-  const bokeh = ctx.createRadialGradient(bx, by, 0, bx, by, W * 0.56 * breath)
-  bokeh.addColorStop(0, `${tint}38`)
-  bokeh.addColorStop(0.45, 'rgba(232, 196, 141, 0.10)')
-  bokeh.addColorStop(1, 'rgba(7, 8, 13, 0)')
-  ctx.fillStyle = bokeh
-  ctx.fillRect(0, 0, W, H)
+    const breath = 1 + Math.sin(elapsed * 0.7) * 0.08 + level * 0.18
+    const bx = W * (0.5 + Math.sin(elapsed * 0.28) * 0.14)
+    const by = H * (0.42 + Math.cos(elapsed * 0.22) * 0.06)
+    const bokeh = ctx.createRadialGradient(bx, by, 0, bx, by, W * 0.56 * breath)
+    bokeh.addColorStop(0, `${tint}38`)
+    bokeh.addColorStop(0.45, 'rgba(232, 196, 141, 0.10)')
+    bokeh.addColorStop(1, 'rgba(7, 8, 13, 0)')
+    ctx.fillStyle = bokeh
+    ctx.fillRect(0, 0, W, H)
+  }
 
   if (scene.grainTile) {
     const pat = ctx.createPattern(scene.grainTile, 'repeat')
@@ -776,21 +1124,35 @@ function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
   ctx.fillRect(0, H - barH, W, 1)
 
   const pad = 48
-  ctx.textBaseline = 'middle'
-  ctx.font = `400 16px ${SERIF}`
-  ctx.fillStyle = 'rgba(241, 227, 200, 0.75)'
-  ctx.textAlign = 'left'
-  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, pad, barH / 2)
+  const logoSize = 44 * Math.max(0.45, Math.min(1.65, L.logo.scale))
+  if (L.logo.shape !== 'hidden') {
+    const lx = pad + L.logo.dx * W + logoSize / 2
+    const ly = (barH - logoSize) / 2 + L.logo.dy * H + logoSize / 2
+    drawPodcastLogo(ctx, scene.cover, lx, ly, logoSize, L.logo.shape === 'card' ? 'card' : 'circle', {
+      ringColor: 'rgba(232, 196, 141, 0.42)',
+    })
+  }
 
-  ctx.font = `400 15px ${SANS}`
-  ctx.fillStyle = 'rgba(232, 196, 141, 0.78)'
-  ctx.textAlign = 'right'
-  ctx.fillText(`●  ${timeLabel(absSec)}`, W - pad, barH / 2)
+  if (L.title.visible) {
+    const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
+    const tx = pad + (L.logo.shape === 'hidden' ? 0 : 56) + L.title.dx * W
+    const ty = barH / 2 + L.title.dy * H
+    ctx.textBaseline = 'middle'
+    ctx.font = `400 ${Math.round(16 * tScale)}px ${SERIF}`
+    ctx.fillStyle = 'rgba(241, 227, 200, 0.8)'
+    ctx.textAlign = 'left'
+    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, ty)
 
-  // Continuous dual-layer cinematic cross-fade between consecutive subtitles
+    ctx.font = `400 ${Math.round(15 * tScale)}px ${SANS}`
+    ctx.fillStyle = 'rgba(232, 196, 141, 0.78)'
+    ctx.textAlign = 'right'
+    ctx.fillText(`●  ${timeLabel(absSec)}`, W - pad + L.title.dx * W, ty)
+  }
+
   const focusPos = continuousFocus(cues, absSec)
   const lineH = Math.round(fontSize * 1.62)
-  const midY = H * 0.51
+  const midX = W / 2 + L.lyrics.dx * W
+  const midY = H * 0.51 + L.lyrics.dy * H
   const family = lyricFontFamily(font)
 
   ctx.textAlign = 'center'
@@ -819,12 +1181,11 @@ function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
     if (blurPx > 0.15 && 'filter' in ctx) ctx.filter = `blur(${blurPx.toFixed(2)}px)`
     const startY = midY - totalH / 2 + fontSize + driftY
     lines.forEach((line, lIdx) => {
-      ctx.fillText(line, W / 2, startY + lIdx * lineH)
+      ctx.fillText(line, midX, startY + lIdx * lineH)
     })
     ctx.restore()
   }
 
-  // Quiet previous-sentence whisper above when settled on a sentence
   const settledIdx = Math.round(focusPos)
   if (settledIdx > 0) {
     const settleAlpha = (1 - Math.abs(settledIdx - focusPos) * 2) * 0.24
@@ -835,16 +1196,16 @@ function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
       ctx.globalAlpha = clamp01(settleAlpha)
       ctx.font = `400 ${Math.round(fontSize * 0.6)}px ${family}`
       ctx.fillStyle = '#d9cdb8'
-      ctx.fillText(prevLines[prevLines.length - 1], W / 2, midY - curH / 2 - 42)
+      ctx.fillText(prevLines[prevLines.length - 1], midX, midY - curH / 2 - 42)
       ctx.restore()
     }
   }
 
-  if (scene.showWave) {
+  if (L.wave.visible) {
     const curH = (wrapped[settledIdx]?.length ?? 1) * lineH
     const pulseW = 48 + level * 110
-    ctx.fillStyle = 'rgba(232, 196, 141, 0.55)'
-    ctx.fillRect((W - pulseW) / 2, midY + curH / 2 + 42, pulseW, 2)
+    ctx.fillStyle = 'rgba(232, 196, 141, 0.62)'
+    ctx.fillRect(W / 2 + L.wave.dx * W - pulseW / 2, midY + curH / 2 + 42 + L.wave.dy * H, pulseW, 2.5)
   }
 
   ctx.fillStyle = 'rgba(241, 227, 200, 0.14)'
@@ -856,106 +1217,130 @@ function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
   ctx.textAlign = 'center'
   ctx.font = `400 18px ${titleFontFamily(scene.font)}`
   ctx.fillStyle = 'rgba(241, 227, 200, 0.78)'
-  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', W / 2, H - barH / 2 - 9)
-  ctx.font = `400 13px ${SANS}`
-  ctx.fillStyle = 'rgba(217, 205, 184, 0.44)'
-  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W / 2, H - barH / 2 + 16)
+  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', W / 2, H - barH / 2 - (L.showWatermark ? 9 : 0))
+  if (L.showWatermark) {
+    ctx.font = `400 13px ${SANS}`
+    ctx.fillStyle = 'rgba(217, 205, 184, 0.44)'
+    ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W / 2, H - barH / 2 + 16)
+  }
   ctx.textAlign = 'left'
 }
 
-function drawVinyl(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed: number, level: number) {
+function drawVinyl(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: StudioLayout, elapsed: number, level: number) {
   const { width: W, height: H, tint, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
   const gold = '#e0be8a'
 
-  const bg = ctx.createLinearGradient(0, 0, 0, H)
-  bg.addColorStop(0, '#140f15')
-  bg.addColorStop(0.5, '#1d1620')
-  bg.addColorStop(1, '#120e15')
-  ctx.fillStyle = bg
-  ctx.fillRect(0, 0, W, H)
-
-  const cx = W / 2
-  const cy = H > 1000 ? 370 : H <= 760 ? 226 : 285
-  const discR = H > 1000 ? 195 : H <= 760 ? 132 : 165
-
-  const halo = ctx.createRadialGradient(cx, cy, discR * 0.7, cx, cy, discR * (1.42 + level * 0.22))
-  halo.addColorStop(0, `${tint}42`)
-  halo.addColorStop(0.55, 'rgba(224, 190, 138, 0.14)')
-  halo.addColorStop(1, 'rgba(20, 15, 21, 0)')
-  ctx.fillStyle = halo
-  ctx.fillRect(0, 0, W, cy + discR * 2)
-
-  ctx.save()
-  ctx.translate(cx, cy)
-  ctx.rotate(elapsed * 0.55)
-
-  const discGrad = ctx.createRadialGradient(0, 0, discR * 0.25, 0, 0, discR)
-  discGrad.addColorStop(0, '#1e1b22')
-  discGrad.addColorStop(0.7, '#0f0d12')
-  discGrad.addColorStop(1, '#1b1820')
-  ctx.fillStyle = discGrad
-  ctx.beginPath()
-  ctx.arc(0, 0, discR, 0, Math.PI * 2)
-  ctx.fill()
-
-  ctx.lineWidth = 1
-  for (let r = discR * 0.42; r < discR - 8; r += 8) {
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)'
-    ctx.beginPath()
-    ctx.arc(0, 0, r, 0, Math.PI * 2)
-    ctx.stroke()
+  if (scene.preparedBg) {
+    ctx.drawImage(scene.preparedBg, 0, 0)
+  } else {
+    const bg = ctx.createLinearGradient(0, 0, 0, H)
+    bg.addColorStop(0, '#140f15')
+    bg.addColorStop(0.5, '#1d1620')
+    bg.addColorStop(1, '#120e15')
+    ctx.fillStyle = bg
+    ctx.fillRect(0, 0, W, H)
   }
 
-  const sheen = ctx.createLinearGradient(-discR, -discR, discR, discR)
-  sheen.addColorStop(0, 'rgba(255, 245, 230, 0)')
-  sheen.addColorStop(0.46, 'rgba(255, 245, 230, 0.08)')
-  sheen.addColorStop(0.54, 'rgba(255, 245, 230, 0)')
-  ctx.fillStyle = sheen
-  ctx.beginPath()
-  ctx.arc(0, 0, discR, 0, Math.PI * 2)
-  ctx.fill()
+  const logoScale = Math.max(0.45, Math.min(1.65, L.logo.scale))
+  const cx = W / 2 + L.logo.dx * W
+  const cy = (H > 1000 ? 370 : H <= 760 ? 226 : 285) + L.logo.dy * H
+  const discR = (H > 1000 ? 195 : H <= 760 ? 132 : 165) * logoScale
 
-  const labelR = discR * 0.36
-  if (scene.cover) {
-    ctx.save()
-    ctx.beginPath()
-    ctx.arc(0, 0, labelR, 0, Math.PI * 2)
-    ctx.clip()
-    ctx.drawImage(scene.cover, -labelR, -labelR, labelR * 2, labelR * 2)
-    ctx.restore()
+  if (L.logo.shape !== 'hidden') {
+    if (L.logo.shape === 'card') {
+      drawPodcastLogo(ctx, scene.cover, cx, cy, discR * 1.68, 'card', {
+        tilt: -0.04 + Math.sin(elapsed * 0.45) * 0.008,
+        ringColor: 'rgba(224, 190, 138, 0.35)',
+      })
+    } else {
+      const halo = ctx.createRadialGradient(cx, cy, discR * 0.7, cx, cy, discR * (1.42 + level * 0.22))
+      halo.addColorStop(0, `${tint}42`)
+      halo.addColorStop(0.55, 'rgba(224, 190, 138, 0.14)')
+      halo.addColorStop(1, 'rgba(20, 15, 21, 0)')
+      ctx.fillStyle = halo
+      ctx.fillRect(0, 0, W, H)
+
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(elapsed * 0.55)
+
+      const discGrad = ctx.createRadialGradient(0, 0, discR * 0.25, 0, 0, discR)
+      discGrad.addColorStop(0, '#1e1b22')
+      discGrad.addColorStop(0.7, '#0f0d12')
+      discGrad.addColorStop(1, '#1b1820')
+      ctx.fillStyle = discGrad
+      ctx.beginPath()
+      ctx.arc(0, 0, discR, 0, Math.PI * 2)
+      ctx.fill()
+
+      ctx.lineWidth = 1
+      for (let r = discR * 0.42; r < discR - 8; r += 8) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)'
+        ctx.beginPath()
+        ctx.arc(0, 0, r, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+
+      const sheen = ctx.createLinearGradient(-discR, -discR, discR, discR)
+      sheen.addColorStop(0, 'rgba(255, 245, 230, 0)')
+      sheen.addColorStop(0.46, 'rgba(255, 245, 230, 0.08)')
+      sheen.addColorStop(0.54, 'rgba(255, 245, 230, 0)')
+      ctx.fillStyle = sheen
+      ctx.beginPath()
+      ctx.arc(0, 0, discR, 0, Math.PI * 2)
+      ctx.fill()
+
+      const labelR = discR * 0.36
+      if (scene.cover) {
+        ctx.save()
+        ctx.beginPath()
+        ctx.arc(0, 0, labelR, 0, Math.PI * 2)
+        ctx.clip()
+        ctx.drawImage(scene.cover, -labelR, -labelR, labelR * 2, labelR * 2)
+        ctx.restore()
+      }
+      ctx.strokeStyle = gold
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(0, 0, labelR, 0, Math.PI * 2)
+      ctx.stroke()
+
+      ctx.fillStyle = '#140f15'
+      ctx.beginPath()
+      ctx.arc(0, 0, 8, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+
+      ctx.strokeStyle = 'rgba(224, 190, 138, 0.25)'
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      ctx.arc(cx, cy, discR + 1, 0, Math.PI * 2)
+      ctx.stroke()
+    }
   }
-  ctx.strokeStyle = gold
-  ctx.lineWidth = 2
-  ctx.beginPath()
-  ctx.arc(0, 0, labelR, 0, Math.PI * 2)
-  ctx.stroke()
 
-  ctx.fillStyle = '#140f15'
-  ctx.beginPath()
-  ctx.arc(0, 0, 8, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.restore()
+  if (L.title.visible) {
+    const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
+    ctx.textBaseline = 'alphabetic'
+    ctx.textAlign = 'center'
+    ctx.font = `400 ${Math.round(16 * tScale)}px ${SERIF}`
+    ctx.fillStyle = 'rgba(224, 190, 138, 0.82)'
+    ctx.fillText(
+      `次要人生 · ${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`,
+      W / 2 + L.title.dx * W,
+      (H > 1000 ? 104 : H <= 760 ? 54 : 74) + L.title.dy * H,
+    )
+  }
 
-  ctx.strokeStyle = 'rgba(224, 190, 138, 0.25)'
-  ctx.lineWidth = 1.5
-  ctx.beginPath()
-  ctx.arc(cx, cy, discR + 1, 0, Math.PI * 2)
-  ctx.stroke()
-
-  ctx.textBaseline = 'alphabetic'
-  ctx.textAlign = 'center'
-  ctx.font = `400 16px ${SERIF}`
-  ctx.fillStyle = 'rgba(224, 190, 138, 0.78)'
-  ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, cx, H > 1000 ? 104 : H <= 760 ? 54 : 74)
-
-  const stageTop = cy + discR + 28
-  const stageBottom = H - (H > 1000 ? 184 : 148)
+  const baseDiscBottom = H > 1000 ? 370 + 195 : H <= 760 ? 226 + 132 : 285 + 165
+  const stageTop = baseDiscBottom + 28 + L.lyrics.dy * H
+  const stageBottom = H - (H > 1000 ? 184 : 148) + L.lyrics.dy * H
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
     stageBottom,
-    x: cx,
+    x: W / 2 + L.lyrics.dx * W,
     align: 'center',
     blurDistant: true,
     activeColor: '#faf2e6',
@@ -967,18 +1352,23 @@ function drawVinyl(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
 
   const pad = 56
   const footY = H - 78
+  if (L.wave.visible) {
+    drawWaveform(ctx, W / 2 + L.wave.dx * W, footY - 46 + L.wave.dy * H, elapsed, level, progress, gold, 'rgba(224, 190, 138, 0.22)', 24)
+  }
   ctx.fillStyle = 'rgba(224, 190, 138, 0.16)'
-  ctx.fillRect(pad, footY - 28, W - pad * 2, 2)
+  ctx.fillRect(pad, footY - 22, W - pad * 2, 2)
   ctx.fillStyle = gold
-  ctx.fillRect(pad, footY - 28, (W - pad * 2) * progress, 2)
+  ctx.fillRect(pad, footY - 22, (W - pad * 2) * progress, 2)
 
   ctx.textAlign = 'center'
   ctx.font = `600 19px ${titleFontFamily(scene.font)}`
   ctx.fillStyle = 'rgba(248, 240, 228, 0.88)'
-  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', cx, footY)
-  ctx.font = `400 13.5px ${SANS}`
-  ctx.fillStyle = 'rgba(217, 205, 184, 0.5)'
-  ctx.fillText('贝儿说 · beiershuo.chenxi.dev', cx, footY + 24)
+  ctx.fillText(wrapLine(ctx, shortTitle(scene.episode), W - pad * 2, 1)[0] ?? '', W / 2, footY + 4)
+  if (L.showWatermark) {
+    ctx.font = `400 13.5px ${SANS}`
+    ctx.fillStyle = 'rgba(217, 205, 184, 0.5)'
+    ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W / 2, footY + 26)
+  }
   ctx.textAlign = 'left'
 }
 
@@ -988,29 +1378,31 @@ export function drawQuoteVideoFrame(
   scene: PreparedScene,
   elapsed: number,
   level = 0.25,
+  layoutOverride?: StudioLayout,
 ) {
+  const L = layoutOverride ?? scene.layout
   if (scene.style === 'burgundy') {
-    drawEditorialCover(ctx, scene, elapsed, level, {
+    drawEditorialCover(ctx, scene, L, elapsed, level, {
       bgTop: '#4e141f', bgMid: '#3f0e17', bgBot: '#2d0910',
       dot: 'rgba(255, 224, 212, 0.08)', accent: '#f0cbb0',
       title: 'rgba(248, 236, 224, 0.92)', active: '#ffffff',
       muted: 'rgba(235, 204, 196, 0.48)', far: 'rgba(235, 204, 196, 0.24)',
     })
   } else if (scene.style === 'forest') {
-    drawEditorialCover(ctx, scene, elapsed, level, {
+    drawEditorialCover(ctx, scene, L, elapsed, level, {
       bgTop: '#133028', bgMid: '#0e251f', bgBot: '#081814',
       dot: 'rgba(214, 242, 226, 0.07)', accent: '#bfe9cf',
       title: 'rgba(236, 244, 238, 0.92)', active: '#f7fbf8',
       muted: 'rgba(196, 220, 208, 0.46)', far: 'rgba(196, 220, 208, 0.22)',
     })
   } else if (scene.style === 'paper') {
-    drawPaper(ctx, scene, elapsed, level)
+    drawPaper(ctx, scene, L, elapsed, level)
   } else if (scene.style === 'cinema') {
-    drawCinema(ctx, scene, elapsed, level)
+    drawCinema(ctx, scene, L, elapsed, level)
   } else if (scene.style === 'vinyl') {
-    drawVinyl(ctx, scene, elapsed, level)
+    drawVinyl(ctx, scene, L, elapsed, level)
   } else {
-    drawNebula(ctx, scene, elapsed, level)
+    drawNebula(ctx, scene, L, elapsed, level)
   }
 }
 

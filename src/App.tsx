@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowUpRight, BookOpen, Captions, Check, Ear, Headphones, Heart, History, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
+  ArrowUpRight, BookOpen, Captions, Check, Ear, Headphones, Heart, History, Link2, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
 } from 'lucide-react'
 import {
   ENTITY_LABELS, dayLabel, entityPath, episodeLabel, indexPath, loadAtlas, momentSource, parseRoute, shortTitle, timeLabel,
@@ -17,7 +17,8 @@ import { SearchSpace } from './SearchSpace'
 import { ShowLinks } from './ShowLinks'
 import { useAmbient } from './ambient'
 import { pageview, track } from './analytics'
-import { failBoot } from './boot'
+import { failBoot, finishBootImmediate } from './boot'
+import { VideoStudioPage } from './VideoStudioPage'
 import { SHEET_QUERY, useMediaQuery } from './dialog'
 import { StarMap, type GalaxyStar } from './StarMap'
 import { segmentsOf, usePlayer, type Cue } from './player'
@@ -167,8 +168,23 @@ export function App() {
   const segments = useMemo(() => segmentsOf(atlas?.moments ?? []), [atlas])
   const player = usePlayer(segments.next)
   const memory = useListeningMemory()
+  const bootAutoplayed = useRef(false)
+
+  // Deep link with `/?episode=<id>&t=<sec>`: start playing straight from that shared timestamp as soon as the atlas loads.
+  useEffect(() => {
+    if (bootAutoplayed.current || !atlas || !lyricsEpisodeId || lyricsInitialTime === null) return
+    const target = atlas.episodes.find(item => item.id === lyricsEpisodeId)
+    if (!target) return
+    bootAutoplayed.current = true
+    player.play(segments.cue(target, lyricsInitialTime, shortTitle(target), true))
+  }, [atlas, lyricsEpisodeId, lyricsInitialTime, player, segments])
+  const isStudio = Boolean(route && 'studio' in route)
   // Site music sits low under an episode, and goes silent under episodes with their own music bed or inside the Video Studio.
-  const music = useAmbient(studioOpen ? 'mute' : player.playing ? (player.cue?.episode.musicBed ? 'mute' : 'low') : 'none')
+  const music = useAmbient(isStudio || studioOpen ? 'mute' : player.playing ? (player.cue?.episode.musicBed ? 'mute' : 'low') : 'none')
+
+  useEffect(() => {
+    if (isStudio && atlas) finishBootImmediate()
+  }, [isStudio, atlas])
 
   // Overlay pages record in history.state how many pages deep they are, and whether the chain began at a
   // deep link (`base`: no map underneath). ✕ then returns to the map in one step, whatever the depth.
@@ -264,15 +280,20 @@ export function App() {
     if (viewNebula) params.set('topic', viewNebula)
     if (starId) params.set('star', starId)
     if (momentId) params.set('moment', momentId)
-    if (episodeId) params.set('episode', episodeId)
+    if (episodeId) {
+      params.set('episode', episodeId)
+    } else if (lyricsEpisodeId) {
+      params.set('episode', lyricsEpisodeId)
+      if (lyricsInitialTime !== null) params.set('t', String(Math.floor(lyricsInitialTime)))
+    }
     // Campaign tags on the link someone arrived by stay, so statistics can credit where the visit came from.
     for (const [key, value] of new URLSearchParams(window.location.search)) if (key.startsWith('utm_')) params.set(key, value)
     window.history.replaceState(null, '', params.size ? `/?${params}` : '/')
-  }, [viewNebula, starId, momentId, route, episodeId])
+  }, [viewNebula, starId, momentId, route, episodeId, lyricsEpisodeId, lyricsInitialTime])
 
   // Statistics (README · 统计): one page view per page (the map, or an entity or index page over it), and what is
   // opened on the map, including from a shared link.
-  const page = route ? ('id' in route ? `${route.kind}/${route.id}` : route.index) : ''
+  const page = route ? ('studio' in route ? 'studio' : 'id' in route ? `${route.kind}/${route.id}` : route.index) : ''
   useEffect(() => { pageview() }, [page])
   useEffect(() => {
     const episode = episodes.get(episodeId)
@@ -448,6 +469,10 @@ export function App() {
         <MusicPlayer music={music} />
       </main>
     )
+  }
+
+  if (isStudio) {
+    return <VideoStudioPage atlas={atlas} onBackToMap={closeOverlay} />
   }
 
   const focusedTopic = topics.find(item => item.id === viewNebula) ?? null
@@ -994,11 +1019,26 @@ function PlayerBar({ player, onOpen, onLyrics }: {
   player: ReturnType<typeof usePlayer>; onOpen?: () => void; onLyrics: () => void
 }) {
   const { cue, playing, loading, finished, position, error, next } = player
+  const [copiedLink, setCopiedLink] = useState(false)
   if (!cue) return null
   const bounded = cue.endSec !== null
   const length = bounded ? Math.max(1, cue.endSec! - cue.startSec) : cue.episode.durationSec
   const elapsed = bounded ? Math.min(length, Math.max(0, position - cue.startSec)) : position
   const status = error || (finished ? '这段听完了' : loading ? '正在载入…' : `${timeLabel(elapsed)} / ${timeLabel(length)}`)
+  const copyCurrentMoment = async () => {
+    const sec = Math.max(0, Math.floor(position))
+    const url = new URL(`/?${new URLSearchParams({ episode: cue.episode.id, t: String(sec) })}`, window.location.origin).href
+    track('timestamp_shared', { episode: episodeLabel(cue.episode), start_sec: sec, via: 'mini_player' })
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedLink(true)
+      window.setTimeout(() => setCopiedLink(false), 1800)
+    } catch {
+      if (navigator.share) {
+        try { await navigator.share({ title: `${episodeLabel(cue.episode)} · ${timeLabel(sec)}`, url }) } catch { /* cancelled */ }
+      }
+    }
+  }
   return (
     <div className={`player${finished ? ' is-finished' : ''}`} role="region" aria-label="正在播放"
       style={{ '--progress': Math.min(1, elapsed / Math.max(1, length)) } as React.CSSProperties}>
@@ -1013,6 +1053,10 @@ function PlayerBar({ player, onOpen, onLyrics }: {
           ? <button className="player-title" type="button" onClick={onOpen} title="在星图上找到这一段">{cue.title}</button>
           : <span className="player-title">{cue.title}</span>}
       </div>
+      <button className="icon-button player-lyrics" type="button" onClick={() => void copyCurrentMoment()}
+        aria-label="复制此刻播放链接" title={copiedLink ? '已复制直达链接！' : `复制 ${timeLabel(position)} 直达播放链接`}>
+        {copiedLink ? <Check size={17} strokeWidth={1.8} aria-hidden="true" /> : <Link2 size={17} strokeWidth={1.6} aria-hidden="true" />}
+      </button>
       <button className="icon-button player-lyrics" type="button" onClick={onLyrics}
         aria-label="展开逐字稿播放器" title="展开逐字稿播放器">
         <Captions size={18} strokeWidth={1.6} aria-hidden="true" />
