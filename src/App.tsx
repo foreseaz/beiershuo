@@ -155,6 +155,9 @@ export function App() {
   const [previewEpisode, setPreviewEpisode] = useState<string | null>(null)
   const [lyricsEpisodeId, setLyricsEpisodeId] = useState(() => readUrl().t !== null ? readUrl().episode : '')
   const [lyricsInitialTime, setLyricsInitialTime] = useState<number | null>(() => readUrl().t)
+  const [dismissedPromo, setDismissedPromo] = useState(() => {
+    try { return window.sessionStorage.getItem('beiershuo.promo.dismissed') ?? '' } catch { return '' }
+  })
   const [panel, setPanel] = useState<Panel>(null)
   const [route, setRoute] = useState(() => parseRoute(window.location.pathname))
   const reducedMotion = useReducedMotion()
@@ -614,8 +617,67 @@ export function App() {
       {shared && <ShareDialog {...shared} episodes={episodes} moments={moments} onClose={closeShare} />}
       <Brand show={atlas.show} />
       <MusicPlayer music={music} />
+      {!entity && !index && !player.cue && !card && !panel && !lyricsEpisode && !shared && timeline[0] && dismissedPromo !== timeline[0].id && (
+        <LatestEpisodePopup
+          episode={timeline[0]}
+          tint={topics.find(item => item.id === entities.get(galaxy.episodeStars.get(timeline[0].id)?.[0] ?? '')?.topic)?.color ?? '#9fb0ff'}
+          onListen={() => {
+            track('latest_popup_played', { episode: episodeLabel(timeline[0]), title: shortTitle(timeline[0]) })
+            openLyrics(timeline[0], true, 0)
+          }}
+          onExplore={() => {
+            track('latest_popup_opened', { episode: episodeLabel(timeline[0]), title: shortTitle(timeline[0]) })
+            selectEpisode(timeline[0].id)
+          }}
+          onDismiss={() => {
+            setDismissedPromo(timeline[0].id)
+            try { window.sessionStorage.setItem('beiershuo.promo.dismissed', timeline[0].id) } catch { /* private mode */ }
+          }}
+        />
+      )}
       {!entity && !index && playerBar}
     </main>
+  )
+}
+
+/** Quiet bottom-right nudge promoting the newest episode so first-time visitors can jump straight into listening. */
+function LatestEpisodePopup({ episode, tint, onListen, onExplore, onDismiss }: {
+  episode: Episode; tint: string; onListen: () => void; onExplore: () => void; onDismiss: () => void
+}) {
+  return (
+    <aside
+      className="latest-popup"
+      aria-label="最新一期推荐"
+      style={{ '--promo-tint': tint } as React.CSSProperties}
+    >
+      <div className="latest-popup-head">
+        <span className="latest-popup-kicker">
+          <i aria-hidden="true" />
+          最新更新 · {episodeLabel(episode)} · {dayLabel(episode.publishedAt)}
+        </span>
+        <button className="icon-button latest-popup-close" type="button" onClick={onDismiss} aria-label="收起推荐">
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+      <button className="latest-popup-body" type="button" onClick={onListen}>
+        <span className="latest-popup-cover">
+          <img src="/brand/show-cover.png" alt="" />
+          <span className="latest-popup-play" aria-hidden="true"><Play size={14} fill="currentColor" /></span>
+        </span>
+        <span className="latest-popup-text">
+          <strong>{shortTitle(episode)}</strong>
+          <small>{Math.round(episode.durationSec / 60)} 分钟 · 同步逐字稿</small>
+        </span>
+      </button>
+      <div className="latest-popup-actions">
+        <button className="latest-popup-cta" type="button" onClick={onListen}>
+          <Play size={12} fill="currentColor" aria-hidden="true" /> 立即收听
+        </button>
+        <button className="latest-popup-link" type="button" onClick={onExplore}>
+          看星图脉络
+        </button>
+      </div>
+    </aside>
   )
 }
 
