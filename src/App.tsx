@@ -24,6 +24,7 @@ import { segmentsOf, usePlayer, type Cue } from './player'
 import { ApplePodcastsIcon, XiaoyuzhouIcon } from './platforms'
 import type { ShareSubject } from './shareCard'
 import type { Thread, Travel } from './scene/GalaxyScene'
+import { getEpisodeLyrics, getLoadedBundle, loadTranscriptBundle, type LyricCue, type TranscriptBundle } from './transcripts'
 
 type Panel = 'search' | null
 type Partner = { id: string; shared: number }
@@ -948,6 +949,7 @@ function PlayerBar({ player, onOpen, onLyrics }: {
   return (
     <div className={`player${finished ? ' is-finished' : ''}`} role="region" aria-label="正在播放"
       style={{ '--progress': Math.min(1, elapsed / Math.max(1, length)) } as React.CSSProperties}>
+      <MiniLyrics episode={cue.episode} position={position} onOpen={onLyrics} />
       <button className={`player-toggle${loading && !finished ? ' is-loading' : ''}`} type="button" onClick={player.toggle}
         aria-label={finished ? '重听这一段' : playing ? '暂停' : '播放'}>
         {finished ? <RotateCcw size={16} aria-hidden="true" /> : playing ? <Pause size={16} aria-hidden="true" /> : <Play size={16} aria-hidden="true" />}
@@ -973,6 +975,72 @@ function PlayerBar({ player, onOpen, onLyrics }: {
       <button className="icon-button" type="button" aria-label="停止播放" onClick={player.close}><X size={16} aria-hidden="true" /></button>
       <span className="player-progress" aria-hidden="true" />
     </div>
+  )
+}
+
+/**
+ * Floating live transcript line hovering softly above the mini player. Each spoken line drifts in and
+ * fades gently away as the host moves to the next sentence; clicking it unfolds the full lyrics player.
+ */
+function MiniLyrics({ episode, position, onOpen }: { episode: Episode; position: number; onOpen: () => void }) {
+  const [bundle, setBundle] = useState<TranscriptBundle | null>(() => getLoadedBundle())
+  const [shown, setShown] = useState<{ current: LyricCue | null; outgoing: LyricCue | null }>({ current: null, outgoing: null })
+  const lastId = useRef('')
+
+  useEffect(() => {
+    if (bundle) return
+    let live = true
+    loadTranscriptBundle().then(loaded => { if (live) setBundle(loaded) }).catch(() => {})
+    return () => { live = false }
+  }, [bundle])
+
+  const cues = useMemo(() => (bundle ? getEpisodeLyrics(bundle, episode.id, episode.title).cues : []), [bundle, episode.id, episode.title])
+
+  const active = useMemo(() => {
+    if (!cues.length) return null
+    let found: LyricCue | null = null
+    for (let i = 0; i < cues.length; i += 1) {
+      if (cues[i].startSec <= position + 0.15) found = cues[i]
+      else break
+    }
+    if (!found || position > found.endSec + 2.6) return null
+    return found
+  }, [cues, position])
+
+  useEffect(() => {
+    const nextId = active?.id ?? ''
+    if (nextId === lastId.current) return
+    lastId.current = nextId
+    setShown(prev => ({ current: active, outgoing: prev.current }))
+    const timer = window.setTimeout(() => {
+      setShown(prev => ({ ...prev, outgoing: null }))
+    }, 560)
+    return () => window.clearTimeout(timer)
+  }, [active])
+
+  if (!shown.current && !shown.outgoing) return null
+
+  return (
+    <button
+      type="button"
+      className="mini-lyrics"
+      onClick={onOpen}
+      aria-label="打开完整同步逐字稿"
+      title="点击展开完整逐字稿播放器"
+    >
+      <span className="mini-lyrics-stage" aria-live="polite" aria-atomic="true">
+        {shown.outgoing && (
+          <span key={`out-${shown.outgoing.id}`} className="mini-lyric-line is-out" aria-hidden="true">
+            {shown.outgoing.text}
+          </span>
+        )}
+        {shown.current && (
+          <span key={`in-${shown.current.id}`} className="mini-lyric-line is-in">
+            {shown.current.text}
+          </span>
+        )}
+      </span>
+    </button>
   )
 }
 

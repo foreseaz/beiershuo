@@ -1605,7 +1605,7 @@ button.player-title:hover { text-decoration: underline; text-decoration-color: r
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
   .music-bars i, .lp-eq i { animation: none !important; height: 8px; }
-  .overlay-panel, .search-sheet, .share-stage, .share-tray, .share-skeleton::after, .lp-shell, .lp-backdrop, .latest-popup { animation: none !important; }
+  .overlay-panel, .search-sheet, .share-stage, .share-tray, .share-skeleton::after, .lp-shell, .lp-backdrop, .latest-popup, .mini-lyric-line { animation: none !important; }
 }
 
 /* ------------------------------------------------------------ latest episode popup */
@@ -1675,7 +1675,50 @@ button.player-title:hover { text-decoration: underline; text-decoration-color: r
 }
 .latest-popup-link:hover { color: #fff; }
 
+/* ------------------------------------------------------------ floating mini-player lyrics */
+
+.mini-lyrics {
+  position: absolute; left: 50%; bottom: calc(100% + 12px); transform: translateX(-50%);
+  width: min(560px, calc(100vw - max(32px, var(--safe-left) * 2) - max(32px, var(--safe-right) * 2)));
+  padding: 6px 16px; border-radius: 99px; border: 1px solid transparent; background: transparent;
+  text-align: center; cursor: pointer;
+  transition: opacity 0.28s ease, transform 0.28s ease, background 0.25s ease, border-color 0.25s ease;
+}
+.mini-lyrics:hover, .mini-lyrics:focus-visible {
+  background: rgba(12, 16, 38, 0.62); border-color: rgba(241, 227, 200, 0.2);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+/* Yield cleanly when the reactions pill opens above the player. */
+.player:has(.player-reactions) .mini-lyrics { opacity: 0; pointer-events: none; transform: translate(-50%, -8px); }
+.mini-lyrics-stage { position: relative; display: grid; place-items: center; min-height: 28px; }
+.mini-lyric-line {
+  grid-area: 1 / 1; max-width: 100%;
+  font: 400 15.5px/1.55 var(--serif); letter-spacing: 0.04em; color: rgba(248, 242, 230, 0.92);
+  text-shadow: 0 1px 12px rgba(5, 7, 20, 0.95), 0 0 22px rgba(5, 7, 20, 0.85), 0 0 20px rgba(241, 227, 200, 0.18);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  will-change: opacity, transform, filter;
+}
+.mini-lyric-line.is-in {
+  animation: mini-lyric-in 0.58s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mini-lyric-line.is-out {
+  pointer-events: none;
+  animation: mini-lyric-out 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes mini-lyric-in {
+  from { opacity: 0; transform: translateY(11px) scale(0.985); filter: blur(3px); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+@keyframes mini-lyric-out {
+  from { opacity: 0.92; transform: none; filter: blur(0); }
+  to { opacity: 0; transform: translateY(-14px) scale(0.975); filter: blur(3.5px); }
+}
+.overlay-panel .mini-lyrics { width: min(500px, calc(100% - 16px)); }
+
 @media (max-width: 680px) {
+  .mini-lyrics { width: calc(100vw - 24px); bottom: calc(100% + 10px); padding: 4px 10px; }
+  .mini-lyric-line { font-size: 14.5px; line-height: 1.5; }
+  .space:has(.info-drawer:not(.is-empty)) .mini-lyrics { opacity: 0; pointer-events: none; }
   .latest-popup {
     left: max(12px, var(--safe-left)); right: max(12px, var(--safe-right));
     bottom: calc(14px + env(safe-area-inset-bottom)); width: auto;
