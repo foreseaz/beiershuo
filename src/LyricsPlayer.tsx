@@ -32,6 +32,7 @@ type Props = {
   onStar: (id: string) => void
   onShareEpisode: (episode: Episode, trigger: HTMLButtonElement) => void
   onShareQuote: (share: QuoteShare, path: string, trigger: HTMLButtonElement) => void
+  onStudioChange?: (open: boolean) => void
   onClose: () => void
 }
 
@@ -41,7 +42,7 @@ type MobileTab = 'lyrics' | 'chapters' | 'episodes'
 
 export function LyricsPlayer({
   episode, episodes, episodesById, stars, topics, entities, player, reducedMotion, initialTime,
-  onSelectEpisode, onPlayAt, onStar, onShareEpisode, onShareQuote, onClose,
+  onSelectEpisode, onPlayAt, onStar, onShareEpisode, onShareQuote, onStudioChange, onClose,
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
@@ -68,8 +69,25 @@ export function LyricsPlayer({
   const [clipAnchor, setClipAnchor] = useState<number | null>(null)
   const [clipRange, setClipRange] = useState<[number, number] | null>(null)
   const [videoOpen, setVideoOpen] = useState(false)
+  const wasPlayingBeforeVideo = useRef(false)
   const [pickerTab, setPickerTab] = useState<'all' | 'recent' | 'bookmarks'>('all')
   const [bookmarkSaved, setBookmarkSaved] = useState(false)
+
+  const openVideoStudio = () => {
+    wasPlayingBeforeVideo.current = player.playing
+    if (player.playing) player.pause()
+    setVideoOpen(true)
+    onStudioChange?.(true)
+  }
+
+  const closeVideoStudio = () => {
+    setVideoOpen(false)
+    onStudioChange?.(false)
+    if (wasPlayingBeforeVideo.current) {
+      wasPlayingBeforeVideo.current = false
+      player.resume()
+    }
+  }
 
   const memory = useListeningMemory()
   const recentEpisodes = useMemo(
@@ -910,7 +928,7 @@ export function LyricsPlayer({
                       <button
                         type="button"
                         className="lp-clip-btn lp-clip-btn--primary"
-                        onClick={() => setVideoOpen(true)}
+                        onClick={openVideoStudio}
                       >
                         <Film size={14} aria-hidden="true" /> 导出视频
                       </button>
@@ -1063,7 +1081,7 @@ export function LyricsPlayer({
           tint={activeTint}
           chapterTitle={selectedChapterTitle}
           onChangeRange={setClipRange}
-          onClose={() => setVideoOpen(false)}
+          onClose={closeVideoStudio}
         />
       )}
     </dialog>

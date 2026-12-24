@@ -302,6 +302,18 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     if (audioRef.current) audioRef.current.playbackRate = nextRate
   }, [])
 
+  const pause = useCallback(() => {
+    audioRef.current?.pause()
+  }, [])
+
+  const resume = useCallback(() => {
+    const audio = audioRef.current
+    if (!audio || !cueRef.current || !audio.paused) return
+    if (finishedRef.current) audio.currentTime = cueRef.current.startSec
+    setError('')
+    void audio.play().catch(() => {})
+  }, [])
+
   const close = useCallback(() => {
     audioRef.current?.pause()
     setCue(null)
@@ -315,5 +327,5 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   }, [])
 
   const next = cue ? nextOf(cue) : null
-  return { cue, playing, loading, finished, position, duration, rate, error, next, play, toggle, back, forward, seek, setRate, close }
+  return { cue, playing, loading, finished, position, duration, rate, error, next, play, toggle, pause, resume, back, forward, seek, setRate, close }
 }

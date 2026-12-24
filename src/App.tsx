@@ -157,6 +157,7 @@ export function App() {
   const [previewEpisode, setPreviewEpisode] = useState<string | null>(null)
   const [lyricsEpisodeId, setLyricsEpisodeId] = useState(() => readUrl().t !== null ? readUrl().episode : '')
   const [lyricsInitialTime, setLyricsInitialTime] = useState<number | null>(() => readUrl().t)
+  const [studioOpen, setStudioOpen] = useState(false)
   const [dismissedPromo, setDismissedPromo] = useState(() => {
     try { return window.sessionStorage.getItem('beiershuo.promo.dismissed') ?? '' } catch { return '' }
   })
@@ -166,8 +167,8 @@ export function App() {
   const segments = useMemo(() => segmentsOf(atlas?.moments ?? []), [atlas])
   const player = usePlayer(segments.next)
   const memory = useListeningMemory()
-  // Site music sits low under an episode, and goes silent under episodes with their own music bed.
-  const music = useAmbient(player.playing ? (player.cue?.episode.musicBed ? 'mute' : 'low') : 'none')
+  // Site music sits low under an episode, and goes silent under episodes with their own music bed or inside the Video Studio.
+  const music = useAmbient(studioOpen ? 'mute' : player.playing ? (player.cue?.episode.musicBed ? 'mute' : 'low') : 'none')
 
   // Overlay pages record in history.state how many pages deep they are, and whether the chain began at a
   // deep link (`base`: no map underneath). ✕ then returns to the map in one step, whatever the depth.
@@ -619,7 +620,8 @@ export function App() {
             trigger.focus({ preventScroll: true })
             setShared({ subject, path })
           }}
-          onClose={() => { setLyricsEpisodeId(''); setLyricsInitialTime(null) }}
+          onStudioChange={setStudioOpen}
+          onClose={() => { setStudioOpen(false); setLyricsEpisodeId(''); setLyricsInitialTime(null) }}
         />
       )}
       {shared && <ShareDialog {...shared} episodes={episodes} moments={moments} onClose={closeShare} />}

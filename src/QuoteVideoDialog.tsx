@@ -135,6 +135,19 @@ export function QuoteVideoDialog({ episode, allCues, range, tint, chapterTitle, 
     stopAudition()
   }, [])
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.code === 'Space' && !result && !exporting) {
+        const tag = (event.target as HTMLElement | null)?.tagName
+        if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'A') return
+        event.preventDefault()
+        toggleAudition()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
   const toggleAudition = () => {
     if (!episode.audioUrl || !scene) return
     if (auditioning) {

@@ -471,7 +471,7 @@ function drawEditorialCover(
     const titleY = coverCy + coverSize * 0.5 + (tall ? 78 : 54)
     ctx.font = `600 ${tall ? 30 : 26}px ${titleFont}`
     ctx.fillStyle = palette.title
-    const fullTitle = `${shortTitle(scene.episode)} ｜ ${episodeLabel(scene.episode)}`
+    const fullTitle = `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`
     const titleLines = wrapLine(ctx, fullTitle, W - pad * 2, 2)
     titleLines.forEach((line, idx) => ctx.fillText(line, pad, titleY + idx * (tall ? 44 : 38)))
     timeY = titleY + titleLines.length * (tall ? 44 : 38) + (tall ? 32 : 20)
