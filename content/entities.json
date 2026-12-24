@@ -45,7 +45,10 @@
     {"id": "jules-verne", "name": "儒勒·凡尔纳", "aliases": ["凡尔纳", "Jules Verne"], "note": "法国小说家，《海底两万里》的作者。", "wiki": "Jules_Verne"},
     {"id": "denis-villeneuve", "name": "丹尼斯·维伦纽瓦", "aliases": ["维伦纽瓦", "Denis Villeneuve"], "note": "加拿大导演，执导电影《降临》。", "wiki": "Denis_Villeneuve"},
     {"id": "tony-kaye", "name": "托尼·凯耶", "aliases": ["托尼·凯耶", "Tony Kaye"], "note": "英国导演，执导电影《超脱》。", "wiki": "Tony_Kaye_(director)"},
-    {"id": "john-kay", "name": "约翰·凯", "aliases": ["约翰·凯", "John Kay"], "note": "英国经济学家，主张许多目标只能迂回地去实现。", "wiki": "John_Kay_(economist)"}
+    {"id": "john-kay", "name": "约翰·凯", "aliases": ["约翰·凯", "John Kay"], "note": "英国经济学家，主张许多目标只能迂回地去实现。", "wiki": "John_Kay_(economist)"},
+    {"id": "du-sujuan", "name": "杜素娟", "aliases": ["杜素娟"], "note": "华东政法大学文学教授，主张「文学就是人学」，常与年轻人聊成长与文学。"},
+    {"id": "william-james", "name": "威廉·詹姆斯", "aliases": ["威廉·詹姆斯", "威廉詹姆斯", "William James"], "note": "美国哲学家、心理学家，著有《心理学原理》，关注注意力和意识体验。", "wiki": "William_James"},
+    {"id": "eugene-gendlin", "name": "尤金·简德林", "aliases": ["尤金·简德林", "简德林", "Eugene Gendlin", "Gendlin"], "note": "哲学家与人本主义心理学家，聚焦疗法创始人，提出体验先于语言。", "wiki": "Eugene_Gendlin"}
   ],
   "books": [
     {"id": "mans-search-for-meaning", "name": "活出生命的意义", "author": "frankl", "aliases": ["活出生命的意义", "Man's Search for Meaning"], "note": "弗兰克尔记录集中营经历，并阐述意义疗法。"},
@@ -78,7 +81,11 @@
     {"id": "twenty-thousand-leagues", "name": "海底两万里", "author": "jules-verne", "aliases": ["海底两万里", "Twenty Thousand Leagues Under the Seas"], "note": "凡尔纳的科幻小说，讲鹦鹉螺号在海底的航行。"},
     {"id": "neurosis-and-human-growth", "name": "神经症与人的成长", "author": "horney", "aliases": ["神经症与人的成长", "Neurosis and Human Growth"], "note": "霍妮晚年的代表作，讲人为追逐理想化的自我而背离真实的自己。"},
     {"id": "obliquity", "name": "迂回", "author": "john-kay", "aliases": ["迂回", "Obliquity"], "note": "约翰·凯认为，幸福、财富这类目标往往要迂回地追求才能实现。"},
-    {"id": "almanack-of-naval-ravikant", "name": "纳瓦尔宝典", "author": "naval", "aliases": ["纳瓦尔宝典", "The Almanack of Naval Ravikant"], "note": "埃里克·乔根森整理的纳瓦尔访谈与推文，谈财富、判断和幸福。"}
+    {"id": "almanack-of-naval-ravikant", "name": "纳瓦尔宝典", "author": "naval", "aliases": ["纳瓦尔宝典", "The Almanack of Naval Ravikant"], "note": "埃里克·乔根森整理的纳瓦尔访谈与推文，谈财富、判断和幸福。"},
+    {"id": "playing-and-reality", "name": "游戏与现实", "author": "winnicott", "aliases": ["游戏与现实", "Playing and Reality"], "note": "温尼科特的经典著作，探讨过渡客体、游戏空间与创造性体验。"},
+    {"id": "question-concerning-technology", "name": "技术的追问", "author": "heidegger", "aliases": ["技术的追问", "The Question Concerning Technology"], "note": "海德格尔讨论现代技术如何把世界和人一同变成可调度的「资源」。"},
+    {"id": "principles-of-psychology", "name": "心理学原理", "author": "william-james", "aliases": ["心理学原理", "The Principles of Psychology"], "note": "威廉·詹姆斯的心理学奠基著作，探讨注意力、习惯与自我意识。"},
+    {"id": "focusing-oriented-psychotherapy", "name": "聚焦取向体验疗法", "author": "eugene-gendlin", "aliases": ["聚焦取向体验疗法", "Focusing-Oriented Psychotherapy"], "note": "简德林系统阐述聚焦疗法，倾听身体里尚未言明的细微感受。"}
   ],
   "films": [
     {"id": "arrival", "name": "降临", "aliases": ["降临", "Arrival"], "people": ["denis-villeneuve"], "year": 2016, "format": "电影", "note": "如果提前知道会失去，你还会选择相遇吗？"},
@@ -87,7 +94,7 @@
   ],
   "concepts": [
     {"id": "existentialism", "name": "存在主义", "aliases": ["存在主义"], "note": "关注人如何在自由、死亡、孤独和无意义面前活出自己。", "people": ["kierkegaard", "sartre", "heidegger", "yalom"], "topic": "meaning"},
-    {"id": "nihilism", "name": "虚无", "aliases": ["虚无", "无意义"], "note": "觉得一切都没有意义、做什么都没用的感受。", "topic": "meaning"},
+    {"id": "nihilism", "name": "虚无", "aliases": ["虚无", "无意义", "没有意义"], "note": "觉得一切都没有意义、做什么都没用的感受。", "topic": "meaning"},
     {"id": "existential-loneliness", "name": "存在性孤独", "aliases": ["存在性孤独", "存在性的孤独"], "note": "无论关系多亲近，人都无法和另一个人完全合一的那份孤独。", "people": ["yalom"], "topic": "meaning"},
     {"id": "absurd", "name": "荒诞", "aliases": ["荒诞"], "note": "人不断追问意义，而世界保持沉默之间的张力。", "people": ["camus"], "topic": "meaning"},
     {"id": "thrownness", "name": "被抛入", "aliases": ["被抛入"], "note": "人没有选择就来到某个时代、家庭和处境中。", "people": ["heidegger"], "topic": "meaning"},
@@ -105,7 +112,7 @@
     {"id": "repetition-compulsion", "name": "强迫性重复", "aliases": ["强迫性重复"], "note": "不自觉地重复过去痛苦关系或经历的倾向。", "topic": "emotion-body"},
     {"id": "object-constancy", "name": "客体恒常性", "aliases": ["客体恒常性"], "note": "对方暂时不在或令人失望时，依然能感到这段关系还在。", "topic": "connection"},
     {"id": "differentiation-of-self", "name": "自我分化", "aliases": ["自我分化"], "note": "在关系里保持连接，又不和对方融为一体。", "topic": "boundaries"},
-    {"id": "approach-avoidance", "name": "趋近-回避冲突", "aliases": ["趋近-回避冲突", "趋近回避"], "note": "同时想靠近又想逃离同一个人或目标。", "topic": "connection"},
+    {"id": "approach-avoidance", "name": "趋近-回避冲突", "aliases": ["趋近-回避冲突", "趋近回避", "渴望爱与害怕爱"], "note": "同时想靠近又想逃离同一个人或目标。", "topic": "connection"},
     {"id": "attachment", "name": "依恋", "aliases": ["依恋"], "note": "早年和照顾者形成的关系模式，影响成年后的亲密关系。", "people": ["bowlby"], "topic": "connection"},
     {"id": "secure-base", "name": "安全基地", "aliases": ["安全基地", "避风港"], "note": "让人可以出去探索、也能随时回来的可靠关系。", "people": ["bowlby"], "topic": "connection"},
     {"id": "compulsive-self-reliance", "name": "强迫性的自我依赖", "aliases": ["强迫性的自我依赖"], "note": "不敢依赖任何人，凡事只能靠自己。", "people": ["bowlby"], "topic": "connection"},
@@ -125,7 +132,7 @@
     {"id": "uncertainty-intolerance", "name": "不确定性不耐受", "aliases": ["不确定性不耐受", "确定感"], "note": "难以忍受未知，宁愿要一个坏答案也不要没有答案。", "topic": "emotion-body"},
     {"id": "dissociation", "name": "解离", "aliases": ["解离", "抽离"], "note": "感受太强时，意识和身体、情绪暂时分开的保护反应。", "topic": "emotion-body"},
     {"id": "splitting", "name": "非黑即白", "aliases": ["非黑即白"], "note": "只能把人和事看成全好或全坏，难以让矛盾同时存在。", "topic": "emotion-body"},
-    {"id": "integration", "name": "整合能力", "aliases": ["整合"], "note": "允许互相矛盾的感受和真相同时存在的能力。", "topic": "emotion-body"},
+    {"id": "integration", "name": "整合能力", "aliases": ["整合", "矛盾情绪"], "note": "允许互相矛盾的感受和真相同时存在的能力。", "topic": "emotion-body"},
     {"id": "agency", "name": "主体性", "aliases": ["主体性"], "note": "能感受、选择并为自己的经验负责的那个「我」。", "topic": "self-trust"},
     {"id": "self-alienation", "name": "自我异化", "aliases": ["自我异化", "异己的自我"], "note": "和自己的感受隔着一层，按别人的声音活着。", "topic": "self-trust"},
     {"id": "self-determination", "name": "自我决定论", "aliases": ["自我决定论"], "note": "自主感、胜任感和连接感是人的三种基本心理需要。", "topic": "self-trust"},
@@ -135,7 +142,7 @@
     {"id": "anticipatory-grief", "name": "预期性哀伤", "aliases": ["预期性哀伤"], "note": "失去还没真正发生，悲伤已经开始。", "topic": "connection"},
     {"id": "finite-infinite-games", "name": "有限游戏与无限游戏", "aliases": ["有限游戏", "无限游戏"], "note": "为赢而玩的游戏，和为了让游戏继续而玩的游戏。", "topic": "meaning"},
     {"id": "long-termism", "name": "长期主义", "aliases": ["长期主义"], "note": "用更长的时间尺度判断什么值得投入。", "topic": "rhythm"},
-    {"id": "playfulness", "name": "玩乐力", "aliases": ["玩乐力"], "note": "能放松地投入、从任务模式切回体验模式的能力。", "topic": "rhythm"},
+    {"id": "playfulness", "name": "玩乐力", "aliases": ["玩乐力", "游戏心态", "游戏与成长", "玩游戏"], "note": "能放松地投入、从任务模式切回体验模式的能力。", "topic": "rhythm"},
     {"id": "rest-shame", "name": "休息羞耻", "aliases": ["休息羞耻"], "note": "一停下来就觉得自己不够努力的羞耻感。", "topic": "rhythm"},
     {"id": "psychological-detachment", "name": "心理脱离", "aliases": ["心理脱离"], "note": "下班后在心理上真正离开工作，是恢复精力的关键之一。", "topic": "rhythm"},
     {"id": "still-face", "name": "静止脸实验", "aliases": ["静止脸实验"], "note": "照顾者突然面无表情时婴儿的反应，显示回应的重要。", "topic": "connection"},
@@ -161,7 +168,7 @@
     {"id": "comparison", "name": "比较", "aliases": ["比较", "同龄人", "零和"], "note": "拿别人当尺子，有时会让尺子变成裁判。", "topic": "self-worth"},
     {"id": "money", "name": "金钱", "aliases": ["金钱", "谈钱", "花钱", "赚钱"], "note": "人和钱的关系，常常映出人和自己的关系。", "topic": "self-worth"},
     {"id": "idealized-self", "name": "理想自我", "aliases": ["理想自我", "理想化自我", "自我憎恨"], "note": "霍妮：人塑造出一个完美的自己，再用它来憎恨、鞭打真实的自己。", "people": ["horney"], "topic": "self-worth"},
-    {"id": "humanity-as-end", "name": "人是目的", "aliases": ["人是目的", "工具人"], "note": "康德：人永远不该只被当作手段，无论是别人还是你自己。", "people": ["kant"], "topic": "self-worth"},
+    {"id": "humanity-as-end", "name": "人是目的", "aliases": ["人是目的", "工具人", "工具化"], "note": "康德：人永远不该只被当作手段，无论是别人还是你自己。", "people": ["kant"], "topic": "self-worth"},
     {"id": "trauma", "name": "创伤", "aliases": ["创伤", "CPTSD", "闪回"], "note": "过去的伤没有被消化，仍在身体和关系里起作用。", "topic": "emotion-body"},
     {"id": "addiction", "name": "上瘾", "aliases": ["上瘾", "成瘾"], "note": "反复回到一种能暂时止痛的行为。", "topic": "emotion-body"},
     {"id": "anxiety", "name": "焦虑与恐惧", "aliases": ["焦虑", "恐惧"], "note": "身体在为可能的危险做准备。", "topic": "emotion-body"},
@@ -174,6 +181,15 @@
     {"id": "urgency", "name": "着急", "aliases": ["着急"], "note": "想快点抵达的那股劲，能推人向前，也会变成枷锁。", "topic": "rhythm"},
     {"id": "confusion", "name": "迷茫", "aliases": ["迷茫"], "note": "不知道要去哪里，常常是太久没有为自己选择。", "topic": "meaning"},
     {"id": "freedom-of-choice", "name": "选择与自由", "aliases": ["选择自由", "错误选择", "二选一", "两难"], "note": "选择带来自由，也带来眩晕和代价。", "topic": "meaning"},
-    {"id": "aspiration", "name": "愿力", "aliases": ["愿力"], "note": "从心里长出来的力量，朝向方向而不是结果，和被勾起的欲望不同。", "topic": "meaning"}
+    {"id": "aspiration", "name": "愿力", "aliases": ["愿力"], "note": "从心里长出来的力量，朝向方向而不是结果，和被勾起的欲望不同。", "topic": "meaning"},
+    {"id": "rootlessness", "name": "无根感", "aliases": ["无根感", "无根", "漂泊", "奥德赛漂流"], "note": "离开熟悉的坐标后找不到落脚处，也在流动中练习内在的归属感。", "topic": "meaning"},
+    {"id": "ordinary-life", "name": "平凡与有意思", "aliases": ["平凡的人生", "有意思的人生", "小菜园子"], "note": "放下宏大叙事与被看见的执念，在眼前的生活里耕种自己的小菜园。", "topic": "meaning"},
+    {"id": "fear-of-breakdown", "name": "崩溃恐惧", "aliases": ["崩溃恐惧"], "note": "温尼科特：人害怕的崩溃往往早已在早年发生过，只是当时来不及经验。", "people": ["winnicott"], "topic": "emotion-body"},
+    {"id": "self-reparenting", "name": "自我养育", "aliases": ["自我养育", "重新养育"], "note": "成年后重新照顾自己未被回应的需要，走出匮乏循环去经历新的人生。", "topic": "self-trust"},
+    {"id": "love-deprivation", "name": "缺爱与匮乏", "aliases": ["缺爱", "爱的匮乏", "内在匮乏", "匮乏"], "note": "早年情感回应不足留下的空洞，让人一边极度渴望爱，一边不敢相信爱。", "topic": "connection"},
+    {"id": "precocity", "name": "早熟与功能性成熟", "aliases": ["早熟", "功能性成熟"], "note": "过早学会懂事与理解他人，却少了试错和承载矛盾情绪的空间。", "topic": "self-trust"},
+    {"id": "usefulness-trap", "name": "有用性执念", "aliases": ["有用性", "需要「有用」", "万物成为“资源”"], "note": "只用效率和产出衡量一切时，人和世界都会沦为等待调度的资源。", "people": ["heidegger"], "topic": "self-worth"},
+    {"id": "implicit-complexity", "name": "隐含的复杂性", "aliases": ["隐含的复杂性", "体验先于语言"], "note": "简德林：身体里真实的体验总比语言更丰富，尚未说出口时已在运行。", "people": ["eugene-gendlin"], "topic": "emotion-body"},
+    {"id": "ai-humanity", "name": "AI与人的存在", "aliases": ["AI时代", "面对AI", "AI是一面", "AI不只是工具", "把AI当玩伴", "AI为什么", "心理AI", "AI & Humanity", "生而为人"], "note": "在效率和算法都能被替代的时代，重新回到好奇、痛苦与独特性本身。", "topic": "meaning"}
   ]
 }
