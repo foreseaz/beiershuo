@@ -61,7 +61,7 @@ export const VIDEO_STYLES: { id: VideoStyle; label: string; desc: string; swatch
   { id: 'burgundy', label: '酒红封面', desc: '倾斜封面 · 景深字幕', swatch: ['#4a121c', '#2a080f', '#f6e7d8'] },
   { id: 'nebula', label: '星云歌词', desc: '夜空星尘 · 星云呼吸', swatch: ['#11163a', '#080b1f', '#a7baff'] },
   { id: 'forest', label: '松林封面', desc: '静谧松绿 · 景深字幕', swatch: ['#112d26', '#081814', '#d9e8dc'] },
-  { id: 'paper', label: '纸页书摘', desc: '米白书页 · 朱红印章', swatch: ['#f5efe4', '#e8decb', '#b44838'] },
+  { id: 'paper', label: '纸页书摘', desc: '米白书页 · 墨韵排版', swatch: ['#f5efe4', '#e8decb', '#b44838'] },
   { id: 'cinema', label: '电影字幕', desc: '宽银幕黑边 · 柔光焦外', swatch: ['#0b0c12', '#030408', '#e8c48d'] },
   { id: 'vinyl', label: '黑胶唱片', desc: '旋转唱片 · 暖金光晕', swatch: ['#1d1620', '#120d14', '#e0be8a'] },
 ]
@@ -89,7 +89,6 @@ export type VideoResult = {
 const SERIF = '"Beier Serif", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif'
 const SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
 const FPS = 30
-const MAX_CLIP_SEC = 60
 
 const audioCache = new Map<string, AudioBuffer>()
 let coverPromise: Promise<HTMLImageElement | null> | null = null
@@ -287,7 +286,7 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
   const cover = await loadCover()
   const rawStart = Math.max(0, spec.cues[0].startSec - 0.15)
   const rawEnd = spec.cues[spec.cues.length - 1].endSec + 0.45
-  const durationSec = Math.max(2, Math.min(MAX_CLIP_SEC, rawEnd - rawStart))
+  const durationSec = Math.max(2, rawEnd - rawStart)
 
   const layout: StudioLayout = spec.layout
     ? {
@@ -468,37 +467,41 @@ export function computeSceneBoxes(scene: PreparedScene, layoutOverride?: StudioL
   }
 
   if (scene.style === 'paper') {
-    const topY = tall ? 96 : compact ? 70 : 78
-    const logoSize = 44 * logoScale
+    const pad = 58
+    const headerTop = tall ? 86 : compact ? 54 : 68
+    const baseLogo = tall ? 136 : compact ? 92 : 114
+    const logoSize = baseLogo * logoScale
     const logoX = pad + logoDx
-    const logoY = topY - 32 + logoDy
+    const logoY = headerTop + logoDy
     const logoBox: LayerBox | null = L.logo.shape === 'hidden'
       ? null
       : { x: logoX, y: logoY, w: logoSize, h: logoSize }
+    const titleX = pad + (L.logo.shape === 'hidden' ? 0 : baseLogo + 24)
     const titleBox: LayerBox | null = L.title.visible
-      ? { x: pad + (L.logo.shape === 'hidden' ? 0 : 56) + titleDx, y: topY - 26 + titleDy, w: W - pad * 2 - 110, h: 36 }
+      ? { x: titleX + titleDx, y: headerTop + titleDy, w: W - titleX - pad, h: baseLogo }
       : null
-    const stageTop = topY + 42 + lyrDy
-    const stageBottom = H - (L.wave.visible ? (tall ? 240 : 198) : 146) + lyrDy
+    const dividerY = headerTop + baseLogo + (tall ? 30 : 22)
+    const stageTop = dividerY + 18 + lyrDy
+    const stageBottom = H - (L.wave.visible ? 148 : 96) + lyrDy
     const lyricsBox: LayerBox = { x: pad + lyrDx, y: stageTop, w: W - pad * 2, h: Math.max(120, stageBottom - stageTop) }
     const waveBox: LayerBox | null = L.wave.visible
-      ? { x: W * 0.22 + waveDx, y: stageBottom + 14 + waveDy, w: W * 0.56, h: 46 }
+      ? { x: W * 0.22 + waveDx, y: H - 122 + waveDy, w: W * 0.56, h: 46 }
       : null
     return { logo: logoBox, title: titleBox, lyrics: lyricsBox, wave: waveBox }
   }
 
   // nebula (default)
   const topY = tall ? 92 : compact ? 48 : 66
-  const logoSize = 52 * logoScale
+  const logoSize = 64 * logoScale
   const logoX = 56 + logoDx
   const logoY = topY + logoDy
   const logoBox: LayerBox | null = L.logo.shape === 'hidden'
     ? null
     : { x: logoX, y: logoY, w: logoSize, h: logoSize }
   const titleBox: LayerBox | null = L.title.visible
-    ? { x: 56 + 66 + titleDx, y: topY + titleDy, w: W - 180, h: 52 }
+    ? { x: 56 + 78 + titleDx, y: topY + 4 + titleDy, w: W - 190, h: 56 }
     : null
-  const stageTop = topY + 76 + lyrDy
+  const stageTop = topY + 86 + lyrDy
   const stageBottom = H - (L.wave.visible ? (tall ? 236 : 196) : 148) + lyrDy
   const lyricsBox: LayerBox = { x: 56 + lyrDx, y: stageTop, w: W - 112, h: Math.max(120, stageBottom - stageTop) }
   const waveBox: LayerBox | null = L.wave.visible
@@ -912,7 +915,7 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: Stud
 
   const pad = 56
   const topY = H > 1000 ? 92 : H <= 760 ? 48 : 66
-  const logoSize = 52 * Math.max(0.45, Math.min(1.65, L.logo.scale))
+  const logoSize = 64 * Math.max(0.45, Math.min(1.65, L.logo.scale))
   if (L.logo.shape !== 'hidden') {
     const lx = pad + L.logo.dx * W + logoSize / 2
     const ly = topY + L.logo.dy * H + logoSize / 2
@@ -923,19 +926,19 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: Stud
 
   if (L.title.visible) {
     const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
-    const tx = pad + 66 + L.title.dx * W
-    const ty = topY + L.title.dy * H
+    const tx = pad + 78 + L.title.dx * W
+    const ty = topY + 4 + L.title.dy * H
     ctx.textBaseline = 'alphabetic'
     ctx.textAlign = 'left'
-    ctx.font = `600 ${Math.round(22 * tScale)}px ${titleFontFamily(scene.font)}`
+    ctx.font = `600 ${Math.round(23 * tScale)}px ${titleFontFamily(scene.font)}`
     ctx.fillStyle = '#f8f2e6'
-    ctx.fillText('次要人生 · 贝儿说', tx, ty + Math.round(22 * tScale))
+    ctx.fillText('次要人生 · 贝儿说', tx, ty + Math.round(24 * tScale))
     ctx.font = `400 ${Math.round(16 * tScale)}px ${SANS}`
     ctx.fillStyle = 'rgba(217, 205, 184, 0.72)'
-    ctx.fillText(`${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, tx, ty + Math.round(44 * tScale))
+    ctx.fillText(`${episodeLabel(scene.episode)} · ${timeLabel(absSec)}`, tx, ty + Math.round(48 * tScale))
   }
 
-  const stageTop = topY + 76 + L.lyrics.dy * H
+  const stageTop = topY + 86 + L.lyrics.dy * H
   const stageBottom = H - (L.wave.visible ? (H > 1000 ? 236 : 196) : 148) + L.lyrics.dy * H
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
@@ -975,7 +978,9 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: Studi
   const { width: W, height: H, startSec, durationSec } = scene
   const absSec = startSec + elapsed
   const progress = Math.min(1, Math.max(0, elapsed / Math.max(0.1, durationSec)))
-  const seal = '#b44838'
+  const accent = '#a64132'
+  const compact = H <= 760
+  const tall = H > 1050
 
   if (scene.preparedBg) {
     ctx.drawImage(scene.preparedBg, 0, 0)
@@ -996,92 +1001,94 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, L: Studi
     }
   }
 
-  const inset = 34
-  ctx.strokeStyle = 'rgba(38, 33, 27, 0.14)'
+  const inset = 30
+  ctx.strokeStyle = 'rgba(38, 33, 27, 0.13)'
   ctx.lineWidth = 1
   ctx.strokeRect(inset, inset, W - inset * 2, H - inset * 2)
 
-  const pad = 64
-  const topY = H > 1000 ? 96 : H <= 760 ? 70 : 78
-  const logoSize = 44 * Math.max(0.45, Math.min(1.65, L.logo.scale))
+  const pad = 58
+  const headerTop = tall ? 86 : compact ? 54 : 68
+  const baseLogo = tall ? 136 : compact ? 92 : 114
+  const logoSize = baseLogo * Math.max(0.45, Math.min(1.65, L.logo.scale))
 
+  // Well-proportioned archival cover card (default card, draggable & scalable)
   if (L.logo.shape !== 'hidden') {
     const lx = pad + L.logo.dx * W + logoSize / 2
-    const ly = topY - 32 + L.logo.dy * H + logoSize / 2
-    drawPodcastLogo(ctx, scene.cover, lx, ly, logoSize, L.logo.shape === 'card' ? 'card' : 'circle', {
-      ringColor: 'rgba(38, 33, 27, 0.22)',
-      cardBg: '#f5efe4',
+    const ly = headerTop + L.logo.dy * H + logoSize / 2
+    drawPodcastLogo(ctx, scene.cover, lx, ly, logoSize, L.logo.shape === 'circle' ? 'circle' : 'card', {
+      ringColor: 'rgba(38, 33, 27, 0.18)',
+      cardBg: '#efe6d6',
     })
   }
 
+  // Editorial book-page header block beside cover
   if (L.title.visible) {
-    const tScale = Math.max(0.7, Math.min(1.4, L.title.scale))
-    const tx = pad + (L.logo.shape === 'hidden' ? 0 : 56) + L.title.dx * W
-    const ty = topY + L.title.dy * H
+    const tScale = Math.max(0.72, Math.min(1.38, L.title.scale))
+    const tx = pad + (L.logo.shape === 'hidden' ? 0 : baseLogo + 24) + L.title.dx * W
+    const tw = W - (pad + (L.logo.shape === 'hidden' ? 0 : baseLogo + 24)) - pad
+    const ty = headerTop + L.title.dy * H
+
     ctx.textBaseline = 'alphabetic'
     ctx.textAlign = 'left'
-    ctx.font = `400 ${Math.round(18 * tScale)}px ${SERIF}`
-    ctx.fillStyle = 'rgba(38, 33, 27, 0.64)'
-    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, ty)
+    ctx.font = `500 ${Math.round(15 * tScale)}px ${SANS}`
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.52)'
+    ctx.fillText(`次要人生 · ${episodeLabel(scene.episode)}`, tx, ty + Math.round(18 * tScale))
 
-    ctx.font = `400 ${Math.round(16 * tScale)}px ${SANS}`
-    ctx.textAlign = 'right'
-    ctx.fillStyle = 'rgba(38, 33, 27, 0.48)'
-    ctx.fillText(timeLabel(absSec), W - pad - 42 + L.title.dx * W, ty)
-    ctx.textAlign = 'left'
+    const titleFs = Math.round((compact ? 21 : 25) * tScale)
+    const titleLh = Math.round(titleFs * 1.42)
+    ctx.font = `600 ${titleFs}px ${titleFontFamily(scene.font)}`
+    ctx.fillStyle = '#1f1a15'
+    const titleLines = wrapLine(ctx, shortTitle(scene.episode), tw, 2)
+    titleLines.forEach((line, idx) => ctx.fillText(line, tx, ty + Math.round(24 * tScale) + titleFs + idx * titleLh))
+
+    const timeY = ty + baseLogo - 4
+    const curText = timeLabel(absSec)
+    ctx.font = `600 ${Math.round(16 * tScale)}px ${SANS}`
+    ctx.fillStyle = accent
+    ctx.fillText(curText, tx, timeY)
+    const curW = ctx.measureText(curText).width
+    ctx.font = `400 ${Math.round(15 * tScale)}px ${SANS}`
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.45)'
+    ctx.fillText(` / ${timeLabel(scene.episode.durationSec)}`, tx + curW, timeY)
   }
 
-  const sealSize = 28
-  const sx = W - pad - sealSize
-  const sy = topY - 21
-  ctx.strokeStyle = seal
-  ctx.lineWidth = 1.6
-  ctx.strokeRect(sx, sy, sealSize, sealSize)
-  ctx.font = `600 16px ${SERIF}`
-  ctx.fillStyle = seal
-  ctx.textAlign = 'center'
-  ctx.fillText('贝', sx + sealSize / 2, sy + 20)
-  ctx.textAlign = 'left'
-
+  const dividerY = headerTop + baseLogo + (tall ? 30 : 22)
   ctx.fillStyle = 'rgba(38, 33, 27, 0.14)'
-  ctx.fillRect(pad, topY + 18, W - pad * 2, 1)
+  ctx.fillRect(pad, dividerY, W - pad * 2, 1)
 
-  ctx.font = `600 108px ${SERIF}`
-  ctx.fillStyle = 'rgba(180, 72, 56, 0.11)'
-  ctx.fillText('“', pad - 14 + L.lyrics.dx * W, topY + 118 + L.lyrics.dy * H)
-
-  const stageTop = topY + 42 + L.lyrics.dy * H
-  const stageBottom = H - (L.wave.visible ? (H > 1000 ? 240 : 198) : 146) + L.lyrics.dy * H
+  const stageTop = dividerY + 18 + L.lyrics.dy * H
+  const stageBottom = H - (L.wave.visible ? 148 : 96) + L.lyrics.dy * H
   paintScrollingLyrics(ctx, scene, absSec, {
     stageTop,
     stageBottom,
     x: pad + 18 + L.lyrics.dx * W,
-    activeColor: '#1e1a16',
+    focusRatio: 0.26,
+    activeColor: '#1d1915',
     pastAlpha: 0.26,
-    futureAlpha: 0.42,
+    futureAlpha: 0.44,
     farAlpha: 0.18,
-    activeBarColor: seal,
+    activeBarColor: accent,
   })
 
   if (L.wave.visible) {
-    drawWaveform(ctx, W / 2 + L.wave.dx * W, stageBottom + 36 + L.wave.dy * H, elapsed, level, progress, seal, 'rgba(38, 33, 27, 0.16)', 26)
+    drawWaveform(ctx, W / 2 + L.wave.dx * W, H - 102 + L.wave.dy * H, elapsed, level, progress, accent, 'rgba(38, 33, 27, 0.16)', 26)
   }
 
-  const footY = H - 86
   ctx.fillStyle = 'rgba(38, 33, 27, 0.12)'
-  ctx.fillRect(pad, footY - 30, W - pad * 2, 1.5)
-  ctx.fillStyle = seal
-  ctx.fillRect(pad, footY - 30, (W - pad * 2) * progress, 1.5)
-
-  ctx.font = `600 20px ${titleFontFamily(scene.font)}`
-  ctx.fillStyle = '#25201b'
-  ctx.fillText(wrapLine(ctx, `${episodeLabel(scene.episode)} · ${shortTitle(scene.episode)}`, W - pad * 2, 1)[0] ?? '', pad, footY)
+  ctx.fillRect(pad, H - 62, W - pad * 2, 1.5)
+  ctx.fillStyle = accent
+  ctx.fillRect(pad, H - 62, (W - pad * 2) * progress, 1.5)
 
   if (L.showWatermark) {
-    ctx.font = `400 14.5px ${SANS}`
-    ctx.fillStyle = 'rgba(38, 33, 27, 0.5)'
-    const sub = scene.chapterTitle ? `${scene.chapterTitle}  ·  beiershuo.chenxi.dev` : '贝儿说 · beiershuo.chenxi.dev'
-    ctx.fillText(wrapLine(ctx, sub, W - pad * 2, 1)[0] ?? '', pad, footY + 24)
+    ctx.font = `400 14px ${SANS}`
+    ctx.fillStyle = 'rgba(38, 33, 27, 0.48)'
+    ctx.textAlign = 'left'
+    if (scene.chapterTitle) {
+      ctx.fillText(wrapLine(ctx, scene.chapterTitle, W - pad * 2 - 210, 1)[0] ?? '', pad, H - 36)
+    }
+    ctx.textAlign = 'right'
+    ctx.fillText('贝儿说 · beiershuo.chenxi.dev', W - pad, H - 36)
+    ctx.textAlign = 'left'
   }
 }
 

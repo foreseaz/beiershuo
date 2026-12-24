@@ -864,6 +864,8 @@ export function LyricsPlayer({
                   const isPast = activeCueIndex >= 0 && isThisEpisodePlaying && cue.endSec < displayPosition
                   const showSpeakerBadge = Boolean(cue.speaker && cue.speaker !== prevCue?.speaker)
                   const isSelected = Boolean(clipRange && cue.index >= clipRange[0] && cue.index <= clipRange[1])
+                  const isClipStart = Boolean(clipMode && clipRange && cue.index === clipRange[0])
+                  const isClipEnd = Boolean(clipMode && clipRange && cue.index === clipRange[1])
 
                   return (
                     <div key={cue.id} className={`lp-cue-wrap${cue.paragraphStart && index > 0 ? ' is-para' : ''}`}>
@@ -891,7 +893,12 @@ export function LyricsPlayer({
                           aria-pressed={clipMode ? isSelected : undefined}
                           onClick={() => handleLineClick(cue)}
                         >
-                          <span className="lp-line-time">{timeLabel(cue.startSec)}</span>
+                          <span className="lp-line-time">
+                            {timeLabel(cue.startSec)}
+                            {isClipStart && isClipEnd && <em className="lp-clip-tag">起·止</em>}
+                            {isClipStart && !isClipEnd && <em className="lp-clip-tag">起点</em>}
+                            {!isClipStart && isClipEnd && <em className="lp-clip-tag is-end">终点</em>}
+                          </span>
                           <span className="lp-line-text">{renderHighlighted(cue.text)}</span>
                         </button>
                         {!clipMode && (
@@ -956,13 +963,18 @@ export function LyricsPlayer({
             {clipMode && (
               <div className="lp-clip-bar" role="region" aria-label="摘录操作">
                 <div className="lp-clip-info">
-                  {selectedCues.length > 0 ? (
+                  {clipAnchor !== null && selectedCues.length > 0 ? (
+                    <>
+                      <strong>已定起点 {timeLabel(selectedCues[0].startSec)} · 请再点另一句作为终点</strong>
+                      <span>也可以直接保存当前这 1 句</span>
+                    </>
+                  ) : selectedCues.length > 0 ? (
                     <>
                       <strong>已选 {selectedCues.length} 句 · 约 {selectedDuration} 秒</strong>
-                      <span>{timeLabel(selectedCues[0].startSec)} – {timeLabel(selectedCues[selectedCues.length - 1].endSec)}</span>
+                      <span>起点 {timeLabel(selectedCues[0].startSec)} → 终点 {timeLabel(selectedCues[selectedCues.length - 1].endSec)}</span>
                     </>
                   ) : (
-                    <strong>点选任意句子开始摘录</strong>
+                    <strong>点选任意句子作为起点</strong>
                   )}
                 </div>
                 <div className="lp-clip-actions">

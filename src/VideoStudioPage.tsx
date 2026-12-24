@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
-  ArrowLeft, Check, Download, Eye, EyeOff, Film, Image as ImageIcon, Layers, Minus, Move, Pause, Play, Plus,
-  RotateCcw, Search, Share2, SlidersHorizontal, Sparkles, Trash2, Type, Upload, Volume2, X,
+  ArrowDown, ArrowLeft, ArrowUp, Check, Download, Eye, EyeOff, Film, Image as ImageIcon, Layers, Move, Pause, Play,
+  RotateCcw, Search, Share2, SlidersHorizontal, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, X,
 } from 'lucide-react'
 import { episodeLabel, shortTitle, timeLabel, type Atlas, type Episode } from './domain'
 import { track } from './analytics'
@@ -27,6 +27,8 @@ type StudioDraft = {
   font?: VideoFont
   layout?: StudioLayout
   bg?: { blur: number; dim: number; matte: number; dataUrl?: string }
+  leftWidth?: number
+  rightWidth?: number
 }
 
 const DRAFT_KEY = 'beiershuo.studio.draft.v1'
@@ -148,6 +150,14 @@ function defaultRangeForCues(cues: LyricCue[], targetSec: number | null): [numbe
   return [startIdx, endIdx]
 }
 
+function formatDuration(seconds: number): string {
+  const s = Math.max(1, Math.round(seconds))
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return rem ? `${m} 分 ${rem} 秒` : `${m} 分钟`
+}
+
 export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   const query = useMemo(() => readStudioQuery(), [])
   const initialDraft = useMemo(() => readDraft(), [])
@@ -236,6 +246,10 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   const [bgDataUrl, setBgDataUrl] = useState<string>(() => initialDraft.bg?.dataUrl ?? '')
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null)
   const [bgDraggingFile, setBgDraggingFile] = useState(false)
+  const [leftWidth, setLeftWidth] = useState<number>(() => Math.max(240, Math.min(520, initialDraft.leftWidth ?? 320)))
+  const [rightWidth, setRightWidth] = useState<number>(() => Math.max(340, Math.min(600, initialDraft.rightWidth ?? 430)))
+  const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null)
+  const resizeOrigin = useRef<{ side: 'left' | 'right'; startX: number; startW: number } | null>(null)
 
   // Restore saved background image from draft dataUrl
   useEffect(() => {
@@ -258,6 +272,8 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
       font,
       layout,
       bg: { ...bgParams, dataUrl: bgDataUrl || undefined },
+      leftWidth,
+      rightWidth,
     })
     const params = new URLSearchParams({
       episode: episode.id,
@@ -265,7 +281,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
       to: String(safeRange[1]),
     })
     window.history.replaceState(window.history.state, '', `/studio?${params}`)
-  }, [episode, safeRange, style, aspect, font, layout, bgParams, bgDataUrl])
+  }, [episode, safeRange, style, aspect, font, layout, bgParams, bgDataUrl, leftWidth, rightWidth])
 
   const tint = useMemo(() => {
     const firstTopic = episode?.topicIds?.[0]
@@ -297,9 +313,10 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   layoutRef.current = layout
 
   const [scene, setScene] = useState<PreparedScene | null>(null)
-  const [auditioning, setAuditioning] = useState(false)
-  const [previewElapsed, setPreviewElapsed] = useState(0)
-  const previewElapsedRef = useRef(0)
+  const [playing, setPlaying] = useState(false)
+  const [muted, setMuted] = useState(false)
+  const [previewElapsed, setPreviewElapsed] = useState(0.35)
+  const previewElapsedRef = useRef(0.35)
   const manualSeekOffset = useRef<number | null>(null)
   const [exporting, setExporting] = useState(false)
   const [progress, setProgress] = useState(0)
@@ -312,6 +329,10 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   const [draggingLayer, setDraggingLayer] = useState<StudioLayerId | null>(null)
   const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({ x: false, y: false })
   const [cueQuery, setCueQuery] = useState('')
+  const [pickAnchor, setPickAnchor] = useState<number | null>(null)
+  const [hoverCueIdx, setHoverCueIdx] = useState<number | null>(null)
+  const cueRowRefs = useRef<Map<number, HTMLDivElement>>(new Map())
+  const didAutoScrollRange = useRef('')
   const [mobilePane, setMobilePane] = useState<'design' | 'cues' | 'layers'>('design')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -328,17 +349,17 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   const startSec = cues[0]?.startSec ?? 0
   const endSec = cues.at(-1)?.endSec ?? startSec + 5
   const rawDuration = Math.max(1, endSec - startSec)
-  const clippedDuration = Math.min(60, Math.round(rawDuration))
+  const durationText = formatDuration(rawDuration)
   const fileBase = `贝儿说-${episode ? episodeLabel(episode) : 'EP'}-${timeLabel(startSec).replace(/:/g, '-')}-${style}`
   const fileName = `${fileBase}.${result?.ext ?? 'mp4'}`
 
-  const stopAudition = useCallback(() => {
+  const stopPlayback = useCallback(() => {
     const audio = previewAudio.current
     if (audio) {
       audio.pause()
       audio.removeAttribute('src')
     }
-    setAuditioning(false)
+    setPlaying(false)
   }, [])
 
   // Prepare canvas scene when structural props change (dragging dx/dy does NOT re-prepare -> 60fps!)
@@ -348,19 +369,23 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
     let live = true
     setResult(null)
     setError('')
-    stopAudition()
+    stopPlayback()
     if (!episode || !cues.length) return
     void prepareQuoteScene({
       episode, cues, tint, aspect, style, font, showWave: waveVisible, chapterTitle,
       bg: bgConfig,
       layout: layoutRef.current,
     }).then(prepared => {
-      if (live) setScene(prepared)
+      if (!live) return
+      setScene(prepared)
+      const clamped = Math.min(previewElapsedRef.current, Math.max(0.2, prepared.durationSec - 0.1))
+      previewElapsedRef.current = clamped
+      setPreviewElapsed(clamped)
     })
     return () => { live = false }
-  }, [episode, cues, tint, aspect, style, font, waveVisible, lyricsScale, chapterTitle, bgConfig, stopAudition])
+  }, [episode, cues, tint, aspect, style, font, waveVisible, lyricsScale, chapterTitle, bgConfig, stopPlayback])
 
-  // Sync live animation loop with either real audio clock or smooth auto-loop
+  // Render live canvas: holds steadily on exact current frame when paused; advances synced to audio when playing.
   useEffect(() => {
     if (!scene || result) return
     const canvas = previewCanvas.current
@@ -374,32 +399,35 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
 
     const loop = (now: number) => {
       const audio = previewAudio.current
-      let elapsed: number
-      if (auditioning && audio && !audio.paused) {
-        elapsed = Math.max(0, audio.currentTime - scene.startSec)
-        if (elapsed >= scene.durationSec) {
-          audio.currentTime = scene.startSec
-          elapsed = 0
-        }
-      } else if (manualSeekOffset.current !== null) {
+      let elapsed = previewElapsedRef.current
+      if (manualSeekOffset.current !== null) {
         elapsed = manualSeekOffset.current
         origin = now - elapsed * 1000
         manualSeekOffset.current = null
-      } else {
-        elapsed = ((now - origin) / 1000) % Math.max(2, scene.durationSec)
+      } else if (playing) {
+        if (!muted && audio && !audio.paused) {
+          elapsed = Math.max(0, audio.currentTime - scene.startSec)
+          if (elapsed >= scene.durationSec) {
+            audio.currentTime = scene.startSec
+            elapsed = 0
+          }
+          origin = now - elapsed * 1000
+        } else {
+          elapsed = ((now - origin) / 1000) % Math.max(2, scene.durationSec)
+        }
       }
       previewElapsedRef.current = elapsed
-      if (now - lastUiTick > 110) {
+      if (playing && now - lastUiTick > 100) {
         lastUiTick = now
         setPreviewElapsed(elapsed)
       }
-      const wave = 0.22 + 0.42 * Math.abs(Math.sin(elapsed * 3.1))
+      const wave = playing ? (0.22 + 0.44 * Math.abs(Math.sin(elapsed * 3.4))) : 0.24
       drawQuoteVideoFrame(ctx, scene, elapsed, wave, layoutRef.current)
       raf = requestAnimationFrame(loop)
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [scene, result, auditioning])
+  }, [scene, result, playing, muted])
 
   useEffect(() => {
     if (!result) { setVideoUrl(''); return }
@@ -410,29 +438,52 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
 
   useEffect(() => () => {
     abortRef.current?.abort()
-    stopAudition()
-  }, [stopAudition])
+    stopPlayback()
+  }, [stopPlayback])
 
-  const toggleAudition = useCallback(() => {
+  const startAudioFrom = useCallback((secOffset: number) => {
     if (!episode?.audioUrl || !scene) return
-    if (auditioning) {
-      stopAudition()
-      return
-    }
     let audio = previewAudio.current
     if (!audio) {
       audio = new Audio()
       previewAudio.current = audio
     }
-    audio.src = episode.audioUrl
-    const seekTo = scene.startSec + (previewElapsedRef.current < scene.durationSec - 0.5 ? previewElapsedRef.current : 0)
-    const seekAndPlay = () => {
+    audio.muted = muted
+    if (audio.src !== episode.audioUrl) audio.src = episode.audioUrl
+    const seekTo = scene.startSec + (secOffset < scene.durationSec - 0.35 ? secOffset : 0)
+    const goPlay = () => {
       audio!.currentTime = seekTo
-      void audio!.play().then(() => setAuditioning(true)).catch(() => setAuditioning(false))
+      void audio!.play().then(() => setPlaying(true)).catch(() => setPlaying(true))
     }
-    if (audio.readyState >= 1) seekAndPlay()
-    else audio.addEventListener('loadedmetadata', seekAndPlay, { once: true })
-  }, [auditioning, episode?.audioUrl, scene, stopAudition])
+    if (audio.readyState >= 1) goPlay()
+    else audio.addEventListener('loadedmetadata', goPlay, { once: true })
+  }, [episode?.audioUrl, muted, scene])
+
+  const togglePlay = useCallback(() => {
+    if (!scene) return
+    if (playing) {
+      previewAudio.current?.pause()
+      setPlaying(false)
+      return
+    }
+    if (muted || !episode?.audioUrl) {
+      setPlaying(true)
+      return
+    }
+    startAudioFrom(previewElapsedRef.current)
+  }, [episode?.audioUrl, muted, playing, scene, startAudioFrom])
+
+  const toggleMute = useCallback(() => {
+    setMuted(prev => {
+      const next = !prev
+      const audio = previewAudio.current
+      if (audio) audio.muted = next
+      if (!next && playing && (!audio || audio.paused)) {
+        startAudioFrom(previewElapsedRef.current)
+      }
+      return next
+    })
+  }, [playing, startAudioFrom])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -440,12 +491,12 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
         const tag = (event.target as HTMLElement | null)?.tagName
         if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'A') return
         event.preventDefault()
-        toggleAudition()
+        togglePlay()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [exporting, result, toggleAudition])
+  }, [exporting, result, togglePlay])
 
   const scrubTo = (nextSec: number) => {
     if (!scene) return
@@ -454,7 +505,30 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
     manualSeekOffset.current = clamped
     setPreviewElapsed(clamped)
     const audio = previewAudio.current
-    if (auditioning && audio) audio.currentTime = scene.startSec + clamped
+    if (playing && !muted && audio) audio.currentTime = scene.startSec + clamped
+  }
+
+  const startResize = (side: 'left' | 'right', event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setResizingSide(side)
+    resizeOrigin.current = { side, startX: event.clientX, startW: side === 'left' ? leftWidth : rightWidth }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const moveResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const origin = resizeOrigin.current
+    if (!origin) return
+    const delta = event.clientX - origin.startX
+    if (origin.side === 'left') {
+      setLeftWidth(Math.max(240, Math.min(520, origin.startW + delta)))
+    } else {
+      setRightWidth(Math.max(340, Math.min(620, origin.startW - delta)))
+    }
+  }
+
+  const endResize = () => {
+    resizeOrigin.current = null
+    setResizingSide(null)
   }
 
   // Layer boxes in percentage for crisp DOM drag overlays
@@ -565,7 +639,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
 
   const startExport = async () => {
     if (!episode || !cues.length) return
-    stopAudition()
+    stopPlayback()
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -638,27 +712,51 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
   const pickAspect = (next: VideoAspect) => { setAspect(next); updateUserPrefs({ videoAspect: next }) }
   const pickFont = (next: VideoFont) => { setFont(next); updateUserPrefs({ videoFont: next }) }
 
+  const scrollToCueIndex = useCallback((idx: number) => {
+    const el = cueRowRefs.current.get(idx)
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [])
+
+  // Auto-scroll to the selected range once when an episode's transcript first loads
+  useEffect(() => {
+    if (!episode || !allCues.length || !range) return
+    if (didAutoScrollRange.current === episode.id) return
+    didAutoScrollRange.current = episode.id
+    window.requestAnimationFrame(() => {
+      const el = cueRowRefs.current.get(safeRange[0])
+      if (el) el.scrollIntoView({ behavior: 'auto', block: 'center' })
+    })
+  }, [allCues.length, episode, range, safeRange])
+
+  /**
+   * Standard 2-step range picker (just like calendar date-range pickers):
+   * - Click 1: sets this line as the Start anchor (`pickAnchor = idx`, only this line selected) and prompts for End.
+   * - Click 2: sets the full span `[min(anchor, idx), max(anchor, idx)]` and finishes selection.
+   * Users can also click the explicit "设为起点" / "设为终点" buttons on any line at any time.
+   */
   const handleCuePick = (idx: number) => {
-    const [lo, hi] = safeRange
-    if (idx < lo) {
-      // Extend start backward if <= 60s, otherwise start fresh selection here
-      if (allCues[hi].endSec - allCues[idx].startSec <= 60) {
-        setRange([idx, hi])
-      } else {
-        setRange(defaultRangeForCues(allCues, allCues[idx].startSec))
-      }
-    } else if (idx > hi) {
-      if (allCues[idx].endSec - allCues[lo].startSec <= 60) {
-        setRange([lo, idx])
-      } else {
-        setRange(defaultRangeForCues(allCues, allCues[idx].startSec))
-      }
-    } else if (lo === hi) {
+    if (pickAnchor === null) {
+      setPickAnchor(idx)
       setRange([idx, idx])
     } else {
-      // Clicking inside sets a crisp new anchor around this line
-      setRange([idx, Math.min(allCues.length - 1, idx + 2)])
+      const lo = Math.min(pickAnchor, idx)
+      const hi = Math.max(pickAnchor, idx)
+      setRange([lo, hi])
+      setPickAnchor(null)
+      setHoverCueIdx(null)
     }
+  }
+
+  const setExplicitStart = (idx: number) => {
+    setPickAnchor(null)
+    setHoverCueIdx(null)
+    setRange([idx, Math.max(idx, safeRange[1])])
+  }
+
+  const setExplicitEnd = (idx: number) => {
+    setPickAnchor(null)
+    setHoverCueIdx(null)
+    setRange([Math.min(idx, safeRange[0]), idx])
   }
 
   const filteredCues = useMemo(() => {
@@ -689,7 +787,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
             onClick={event => {
               event.preventDefault()
               abortRef.current?.abort()
-              stopAudition()
+              stopPlayback()
               onBackToMap()
             }}
           >
@@ -697,16 +795,18 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
           </a>
           <span className="vs-divider" aria-hidden="true" />
           <span className="vs-brand-badge"><Sparkles size={13} aria-hidden="true" /> 原声视频工坊</span>
-          <label className="vs-ep-select-wrap">
-            <span className="sr-only">选择单集</span>
+          <div className="vs-ep-select-wrap">
             <select
               className="vs-ep-select"
+              aria-label="选择单集"
               value={episode?.id ?? ''}
               disabled={exporting}
               onChange={event => {
                 setEpisodeId(event.target.value)
                 setRange(null)
+                setPickAnchor(null)
                 setResult(null)
+                didAutoScrollRange.current = ''
               }}
             >
               {timeline.map(ep => (
@@ -715,12 +815,12 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                 </option>
               ))}
             </select>
-          </label>
+          </div>
         </div>
 
         <div className="vs-topbar-right">
           <span className="vs-clip-pill">
-            {timeLabel(startSec)} – {timeLabel(endSec)} · {cues.length} 句 · {clippedDuration}s
+            {timeLabel(startSec)} – {timeLabel(endSec)} · {cues.length} 句 · {durationText}
           </span>
           <button
             type="button"
@@ -753,31 +853,105 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
         </div>
       </header>
 
-      {/* Main 3-column studio workspace */}
-      <div className="vs-workspace">
+      {/* Main 3-column resizable studio workspace */}
+      <div
+        className={`vs-workspace${resizingSide ? ' is-resizing' : ''}`}
+        style={{ '--vs-left': `${leftWidth}px`, '--vs-right': `${rightWidth}px` } as CSSProperties}
+      >
         {/* Left column: Episode transcript clip selector */}
         <aside className={`vs-panel vs-panel--left${mobilePane === 'cues' ? ' is-mobile-active' : ''}`} aria-label="选择摘录句子">
           <div className="vs-panel-head">
             <h2><Type size={14} aria-hidden="true" /> 挑选句子片段</h2>
-            <span className="vs-panel-meta">{cues.length} 句 · 约 {clippedDuration} 秒</span>
+            <span className="vs-panel-meta">
+              {cues.length} 句 · {durationText}
+            </span>
           </div>
 
-          <div className="vs-range-bar">
-            <div className="vs-nudge-pill">
-              <span>起句 {timeLabel(startSec)}</span>
-              <div>
-                <button type="button" disabled={exporting || safeRange[0] <= 0} onClick={() => setRange([safeRange[0] - 1, safeRange[1]])} aria-label="向前扩展一句"><Minus size={12} /></button>
-                <button type="button" disabled={exporting || safeRange[0] >= safeRange[1]} onClick={() => setRange([safeRange[0] + 1, safeRange[1]])} aria-label="向后缩进起句"><Plus size={12} /></button>
+          {pickAnchor !== null ? (
+            <div className="vs-pick-banner" role="status" aria-live="polite">
+              <div className="vs-pick-banner-text">
+                <strong>第 2 步：点击另一句作为终点</strong>
+                <span>已定起点 {timeLabel(allCues[pickAnchor]?.startSec ?? 0)}，悬停可预览区间</span>
               </div>
+              <button
+                type="button"
+                className="vs-pick-done"
+                onClick={() => { setPickAnchor(null); setHoverCueIdx(null) }}
+              >
+                只选此句
+              </button>
             </div>
-            <div className="vs-nudge-pill">
-              <span>止句 {timeLabel(endSec)}</span>
-              <div>
-                <button type="button" disabled={exporting || safeRange[1] <= safeRange[0]} onClick={() => setRange([safeRange[0], safeRange[1] - 1])} aria-label="向前缩进止句"><Minus size={12} /></button>
-                <button type="button" disabled={exporting || safeRange[1] >= allCues.length - 1} onClick={() => setRange([safeRange[0], safeRange[1] + 1])} aria-label="向后扩展一句"><Plus size={12} /></button>
+          ) : (
+            <div className="vs-range-box">
+              <div className="vs-range-bar">
+                <div className="vs-endpoint">
+                  <button
+                    type="button"
+                    className="vs-endpoint-jump"
+                    onClick={() => scrollToCueIndex(safeRange[0])}
+                    title="滚动定位到起点句子"
+                  >
+                    <em className="vs-edge-dot is-start">起</em>
+                    <span>{timeLabel(startSec)}</span>
+                  </button>
+                  <div className="vs-endpoint-step">
+                    <button
+                      type="button"
+                      disabled={exporting || safeRange[0] <= 0}
+                      onClick={() => setRange([safeRange[0] - 1, safeRange[1]])}
+                      title="向前多含 1 句"
+                      aria-label="起点向前多含 1 句"
+                    >
+                      <ArrowUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exporting || safeRange[0] >= safeRange[1]}
+                      onClick={() => setRange([safeRange[0] + 1, safeRange[1]])}
+                      title="向后缩进 1 句"
+                      aria-label="起点向后缩进 1 句"
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div className="vs-endpoint">
+                  <button
+                    type="button"
+                    className="vs-endpoint-jump"
+                    onClick={() => scrollToCueIndex(safeRange[1])}
+                    title="滚动定位到终点句子"
+                  >
+                    <em className="vs-edge-dot is-end">止</em>
+                    <span>{timeLabel(endSec)}</span>
+                  </button>
+                  <div className="vs-endpoint-step">
+                    <button
+                      type="button"
+                      disabled={exporting || safeRange[1] <= safeRange[0]}
+                      onClick={() => setRange([safeRange[0], safeRange[1] - 1])}
+                      title="向前缩进 1 句"
+                      aria-label="终点向前缩进 1 句"
+                    >
+                      <ArrowUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exporting || safeRange[1] >= allCues.length - 1}
+                      onClick={() => setRange([safeRange[0], safeRange[1] + 1])}
+                      title="向后多含 1 句"
+                      aria-label="终点向后多含 1 句"
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                  </div>
+                </div>
               </div>
+              <p className="vs-range-hint">
+                点任意一句定起点，再点另一句定终点；也可悬停直接点「设起点 / 设终点」
+              </p>
             </div>
-          </div>
+          )}
 
           <div className="vs-search-box">
             <Search size={13} aria-hidden="true" />
@@ -785,7 +959,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
               type="search"
               value={cueQuery}
               onChange={event => setCueQuery(event.target.value)}
-              placeholder="搜本集金句，点选调整片段…"
+              placeholder="搜本集金句…"
               aria-label="搜索本集逐字稿"
             />
             {cueQuery && (
@@ -793,28 +967,100 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
             )}
           </div>
 
-          <div className="vs-cue-list">
+          <div
+            className="vs-cue-list"
+            onMouseLeave={() => setHoverCueIdx(null)}
+          >
             {loadingBundle && <p className="vs-empty">正在载入全集逐字稿…</p>}
             {bundleError && <p className="vs-empty">{bundleError}</p>}
             {!loadingBundle && !bundleError && filteredCues.map(({ cue, index }) => {
-              const inRange = index >= safeRange[0] && index <= safeRange[1]
-              const isEdge = index === safeRange[0] || index === safeRange[1]
+              const previewLo = pickAnchor !== null && hoverCueIdx !== null ? Math.min(pickAnchor, hoverCueIdx) : null
+              const previewHi = pickAnchor !== null && hoverCueIdx !== null ? Math.max(pickAnchor, hoverCueIdx) : null
+              const inPreview = previewLo !== null && previewHi !== null && index >= previewLo && index <= previewHi
+              const inRange = pickAnchor === null
+                ? index >= safeRange[0] && index <= safeRange[1]
+                : index === pickAnchor
+              const isStart = pickAnchor === null ? index === safeRange[0] : index === pickAnchor
+              const isEnd = pickAnchor === null && index === safeRange[1]
               const isLive = inRange && liveAbsSec >= cue.startSec && liveAbsSec <= cue.endSec + 0.2
+              const previewSpanSec = inPreview && hoverCueIdx === index && previewLo !== null && previewHi !== null
+                ? Math.max(1, Math.round(allCues[previewHi].endSec - allCues[previewLo].startSec))
+                : null
+
               return (
-                <button
+                <div
                   key={cue.id}
-                  type="button"
-                  disabled={exporting}
-                  className={`vs-cue-item${inRange ? ' is-selected' : ''}${isEdge ? ' is-edge' : ''}${isLive ? ' is-live' : ''}`}
-                  onClick={() => handleCuePick(index)}
+                  ref={el => {
+                    if (el) cueRowRefs.current.set(index, el)
+                    else cueRowRefs.current.delete(index)
+                  }}
+                  className={[
+                    'vs-cue-row',
+                    inRange ? 'is-selected' : '',
+                    isStart ? 'is-start' : '',
+                    isEnd ? 'is-end' : '',
+                    inPreview && !inRange ? 'is-preview' : '',
+                    isLive ? 'is-live' : '',
+                  ].filter(Boolean).join(' ')}
+                  onMouseEnter={() => { if (pickAnchor !== null) setHoverCueIdx(index) }}
                 >
-                  <span className="vs-cue-time">{timeLabel(cue.startSec)}</span>
-                  <span className="vs-cue-text">{cue.text}</span>
-                </button>
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    className="vs-cue-main"
+                    onClick={() => handleCuePick(index)}
+                  >
+                    <span className="vs-cue-meta-col">
+                      <span className="vs-cue-time">{timeLabel(cue.startSec)}</span>
+                      {isStart && isEnd && <span className="vs-cue-badge is-both">起 · 止</span>}
+                      {isStart && !isEnd && <span className="vs-cue-badge is-start">起点</span>}
+                      {!isStart && isEnd && <span className="vs-cue-badge is-end">终点</span>}
+                    </span>
+                    <span className="vs-cue-text">{cue.text}</span>
+                  </button>
+
+                  {previewSpanSec !== null ? (
+                    <span className="vs-cue-preview-pill">
+                      设为终点 · {previewHi! - previewLo! + 1} 句 · {formatDuration(previewSpanSec)}
+                    </span>
+                  ) : !exporting && pickAnchor === null && (
+                    <div className="vs-cue-quick">
+                      <button
+                        type="button"
+                        className={isStart ? 'is-current' : ''}
+                        onClick={e => { e.stopPropagation(); setExplicitStart(index) }}
+                        title="把这一句设为片段起点"
+                      >
+                        设起点
+                      </button>
+                      <button
+                        type="button"
+                        className={isEnd ? 'is-current' : ''}
+                        onClick={e => { e.stopPropagation(); setExplicitEnd(index) }}
+                        title="把这一句设为片段终点"
+                      >
+                        设终点
+                      </button>
+                    </div>
+                  )}
+                </div>
               )
             })}
           </div>
         </aside>
+
+        <div
+          className={`vs-splitter${resizingSide === 'left' ? ' is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整左侧句段栏宽度"
+          title="拖动调整宽度，双击恢复默认"
+          onPointerDown={e => startResize('left', e)}
+          onPointerMove={moveResize}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onDoubleClick={() => setLeftWidth(320)}
+        />
 
         {/* Center column: Live interactive draggable canvas stage */}
         <main className="vs-center" onPointerDown={() => setSelectedLayer(null)}>
@@ -972,7 +1218,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
               </div>
             ) : result ? (
               <div className="vs-result-bar">
-                <span className="vs-result-ok"><Check size={15} aria-hidden="true" /> 视频已就绪（{Math.round(result.durationSec)} 秒 · {result.ext.toUpperCase()}）</span>
+                <span className="vs-result-ok"><Check size={15} aria-hidden="true" /> 视频已就绪（{formatDuration(result.durationSec)} · {result.ext.toUpperCase()}）</span>
                 <div className="vs-result-actions">
                   <a className="vs-top-btn vs-top-btn--primary" href={videoUrl} download={fileName}>
                     <Download size={14} aria-hidden="true" /> 下载视频
@@ -991,12 +1237,13 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
               <div className="vs-transport-bar">
                 <button
                   type="button"
-                  className={`qv-audition${auditioning ? ' is-on' : ''}`}
-                  onClick={toggleAudition}
+                  className={`vs-play-btn${playing ? ' is-on' : ''}`}
+                  onClick={togglePlay}
                   disabled={!scene}
+                  aria-label={playing ? '暂停（空格）' : '播放（空格）'}
+                  title={playing ? '暂停（空格）' : '播放（空格）'}
                 >
-                  {auditioning ? <Pause size={14} aria-hidden="true" /> : <Play size={14} fill="currentColor" aria-hidden="true" />}
-                  {auditioning ? '暂停试听' : '带原声试听'}
+                  {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} fill="currentColor" aria-hidden="true" />}
                 </button>
 
                 <span className="vs-time-readout">{timeLabel(liveAbsSec)}</span>
@@ -1011,7 +1258,15 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                   aria-label="预览进度"
                 />
                 <span className="vs-time-readout">{timeLabel(endSec)}</span>
-                <span className="vs-drag-tip"><Volume2 size={12} aria-hidden="true" /> 画面上的 Logo、标题、字幕皆可直接拖动</span>
+                <button
+                  type="button"
+                  className={`vs-mute-btn${muted ? ' is-muted' : ''}`}
+                  onClick={toggleMute}
+                  aria-label={muted ? '开启原声' : '静音预览'}
+                  title={muted ? '开启原声' : '静音预览'}
+                >
+                  {muted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
+                </button>
               </div>
             )}
             {error && <p className="qv-error" role="alert">{error}</p>}
@@ -1030,6 +1285,19 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
             </button>
           </div>
         </main>
+
+        <div
+          className={`vs-splitter${resizingSide === 'right' ? ' is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整右侧样式栏宽度"
+          title="拖动调整宽度，双击恢复默认"
+          onPointerDown={e => startResize('right', e)}
+          onPointerMove={moveResize}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onDoubleClick={() => setRightWidth(430)}
+        />
 
         {/* Right column: Design, custom background & draggable layer inspector */}
         <aside className={`vs-panel vs-panel--right${mobilePane === 'design' || mobilePane === 'layers' ? ' is-mobile-active' : ''}`} aria-label="画面与背景设置">
@@ -1100,7 +1368,7 @@ export function VideoStudioPage({ atlas, onBackToMap }: Props) {
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
-                className="sr-only"
+                hidden
                 onChange={e => { void handleImageFile(e.target.files?.[0]); e.target.value = '' }}
               />
 
