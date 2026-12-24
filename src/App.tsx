@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowUpRight, BookOpen, Check, Ear, Heart, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
+  ArrowUpRight, BookOpen, Captions, Check, Ear, Headphones, Heart, MessageCircleHeart, Pause, Play, RotateCcw, Search, Share2, SkipForward, Users, VolumeX, X,
 } from 'lucide-react'
 import {
   ENTITY_LABELS, dayLabel, entityPath, episodeLabel, indexPath, loadAtlas, momentSource, parseRoute, shortTitle, timeLabel,
@@ -8,6 +8,7 @@ import {
 } from './domain'
 import { EntityPage } from './EntityPage'
 import { EpisodeRail } from './EpisodeRail'
+import { LyricsPlayer } from './LyricsPlayer'
 import { Overlay } from './Overlay'
 import { ShareDialog } from './ShareDialog'
 import { IndexPage } from './IndexPage'
@@ -144,6 +145,7 @@ export function App() {
   // The episode whose card is open, and the one under the pointer on the rail; either lights its sub-topics.
   const [episodeId, setEpisodeId] = useState(() => readUrl().episode)
   const [previewEpisode, setPreviewEpisode] = useState<string | null>(null)
+  const [lyricsEpisodeId, setLyricsEpisodeId] = useState('')
   const [panel, setPanel] = useState<Panel>(null)
   const [route, setRoute] = useState(() => parseRoute(window.location.pathname))
   const reducedMotion = useReducedMotion()
@@ -408,13 +410,13 @@ export function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (shared || event.defaultPrevented) return
+      if (shared || lyricsEpisodeId || event.defaultPrevented) return
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setPanel('search'); return }
       if (event.key === 'Escape' && !panel && !parseRoute(window.location.pathname)) stepBack()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [panel, stepBack, shared])
+  }, [panel, stepBack, shared, lyricsEpisodeId])
 
   const related = useMemo(() => {
     if (!starId) return new Set<string>()
@@ -445,8 +447,25 @@ export function App() {
   const star = starId ? entities.get(starId) : undefined
   const entity = route && 'id' in route ? atlas.entities?.find(item => item.kind === route.kind && item.id === route.id) : undefined
   const index = route && 'index' in route ? route.index : null
+  const lyricsEpisode = lyricsEpisodeId ? episodes.get(lyricsEpisodeId) ?? null : null
+  const openLyrics = (episode?: Episode, autoPlay = false) => {
+    const target = episode ?? player.cue?.episode ?? timeline[0]
+    if (!target) return
+    setPanel(null)
+    setLyricsEpisodeId(target.id)
+    track('lyrics_player_opened', { episode: episodeLabel(target), title: shortTitle(target) })
+    if (autoPlay && player.cue?.episode.id !== target.id) {
+      listen(cueFor(target, 0, shortTitle(target), true))
+    }
+  }
   const playing = player.cue?.momentId ? moments.get(player.cue.momentId) : undefined
-  const playerBar = player.cue && <PlayerBar player={player} onOpen={playing && (() => selectMoment(playing))} />
+  const playerBar = player.cue && !lyricsEpisode && (
+    <PlayerBar
+      player={player}
+      onOpen={playing && (() => selectMoment(playing))}
+      onLyrics={() => openLyrics(player.cue?.episode)}
+    />
+  )
 
   let card: ReactNode = null
   if (moment) {
@@ -466,7 +485,8 @@ export function App() {
       chapters={atlas.moments.filter(item => item.episodeId === episodeId).sort((a, b) => a.startSec - b.startSec)}
       onStar={selectStar} onEntity={openEntity} onClose={() => setEpisodeId('')} onShare={shareEpisode}
       onPlay={(startSec, title) => listen(cueFor(episode, startSec, title))}
-      onPlayAll={() => listen(cueFor(episode, 0, shortTitle(episode), true))} />
+      onPlayAll={() => listen(cueFor(episode, 0, shortTitle(episode), true))}
+      onLyrics={() => openLyrics(episode, false)} />
   }
 
   // The rail marks the episodes behind whatever is open: every episode that mentions the chosen star, in its
@@ -531,6 +551,12 @@ export function App() {
         }} aria-label="书" title="书">
           <BookOpen size={18} strokeWidth={1.5} aria-hidden="true" /> <span>书</span>
         </button>
+        <button type="button" className={lyricsEpisode ? 'is-active' : ''} onClick={event => {
+          event.currentTarget.focus({ preventScroll: true })
+          openLyrics()
+        }} aria-label="收听与逐字稿" title="逐字稿播放器">
+          <Headphones size={18} strokeWidth={1.5} aria-hidden="true" /> <span>收听</span>
+        </button>
       </nav>
       <nav className="corner-actions" aria-label="工具">
         <button type="button" onClick={event => {
@@ -547,6 +573,22 @@ export function App() {
       {panel === 'search' && (
         <SearchSpace atlas={atlas} episodes={episodes} onTopic={focusNebula} onStar={selectStar} onEntity={openEntity} onIndex={openIndex}
           onMoment={selectMoment} onEpisode={selectEpisode} onClose={closePanel} />
+      )}
+      {lyricsEpisode && (
+        <LyricsPlayer
+          episode={lyricsEpisode}
+          episodes={timeline}
+          stars={galaxy.episodeStars.get(lyricsEpisode.id) ?? []}
+          topics={topics}
+          entities={entities}
+          player={player}
+          reducedMotion={reducedMotion}
+          onSelectEpisode={ep => setLyricsEpisodeId(ep.id)}
+          onPlayAt={(ep, startSec, title) => listen(cueFor(ep, startSec, title ?? shortTitle(ep), true))}
+          onStar={id => { setLyricsEpisodeId(''); selectStar(id) }}
+          onShare={shareEpisode}
+          onClose={() => setLyricsEpisodeId('')}
+        />
       )}
       {shared && <ShareDialog {...shared} episodes={episodes} moments={moments} onClose={closeShare} />}
       <Brand show={atlas.show} />
@@ -614,10 +656,10 @@ function MomentCard({ moment, episode, onPlay, onClose, onShare }: {
  * One episode, opened from the rail: the sub-topics it lights on the map (in the order it comes to them), the people
  * and books it mentions, and its chapters, each ready to play.
  */
-function EpisodeCard({ episode, stars, chapters, topics, entities, onStar, onEntity, onPlay, onPlayAll, onClose, onShare }: {
+function EpisodeCard({ episode, stars, chapters, topics, entities, onStar, onEntity, onPlay, onPlayAll, onLyrics, onClose, onShare }: {
   episode: Episode; stars: string[]; chapters: Moment[]; topics: Topic[]; entities: Map<string, Entity>
   onStar: (id: string) => void; onEntity: (entity: Entity) => void; onPlay: (startSec: number, title: string) => void
-  onPlayAll: () => void; onClose: () => void; onShare: (episode: Episode, trigger: HTMLButtonElement) => void
+  onPlayAll: () => void; onLyrics: () => void; onClose: () => void; onShare: (episode: Episode, trigger: HTMLButtonElement) => void
 }) {
   const colorOf = (id: string | undefined) => topics.find(item => item.id === id)?.color
   const tint = colorOf(entities.get(stars[0])?.topic) ?? '#9fb0ff'
@@ -635,6 +677,9 @@ function EpisodeCard({ episode, stars, chapters, topics, entities, onStar, onEnt
       <h2 className="star-card-name">{shortTitle(episode)}</h2>
       <div className="episode-card-actions">
         <button className="card-play" type="button" onClick={onPlayAll}><Play size={13} aria-hidden="true" /> 从头听</button>
+        <button className="star-card-share" type="button" onClick={onLyrics}>
+          <Captions size={13} aria-hidden="true" /> 逐字稿
+        </button>
         <button className="star-card-share" type="button" onClick={event => onShare(episode, event.currentTarget)}>
           <Share2 size={13} aria-hidden="true" /> 分享单集
         </button>
@@ -808,7 +853,9 @@ function StarCard({ star, topics, entities, episodes, moments, partners, onStar,
  * within the segment, and at its end the player stops and offers the next one. The title leads back to the segment's
  * card on the map.
  */
-function PlayerBar({ player, onOpen }: { player: ReturnType<typeof usePlayer>; onOpen?: () => void }) {
+function PlayerBar({ player, onOpen, onLyrics }: {
+  player: ReturnType<typeof usePlayer>; onOpen?: () => void; onLyrics: () => void
+}) {
   const { cue, playing, loading, finished, position, error, next } = player
   if (!cue) return null
   const bounded = cue.endSec !== null
@@ -828,6 +875,10 @@ function PlayerBar({ player, onOpen }: { player: ReturnType<typeof usePlayer>; o
           ? <button className="player-title" type="button" onClick={onOpen} title="在星图上找到这一段">{cue.title}</button>
           : <span className="player-title">{cue.title}</span>}
       </div>
+      <button className="icon-button player-lyrics" type="button" onClick={onLyrics}
+        aria-label="展开逐字稿播放器" title="展开逐字稿播放器">
+        <Captions size={18} strokeWidth={1.6} aria-hidden="true" />
+      </button>
       {bounded && <Reactions cue={cue} />}
       {finished && next
         ? <button className="player-next" type="button" onClick={() => player.play(next)} aria-label={`下一段：${next.title}`}>

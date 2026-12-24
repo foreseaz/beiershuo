@@ -53,10 +53,13 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   const [loading, setLoading] = useState(false)
   const [finished, setFinishedState] = useState(false)
   const [position, setPosition] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [rate, setRateState] = useState(1)
   const [error, setError] = useState('')
   // The audio events read these, so they never wait for a render.
   const cueRef = useRef<Cue | null>(null)
   const finishedRef = useRef(false)
+  const rateRef = useRef(1)
   const nextRef = useRef(nextOf)
   nextRef.current = nextOf
   const playRef = useRef<(cue: Cue) => void>(() => {})
@@ -142,6 +145,10 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
       finishedRef.current = true
       setFinishedState(true)
     }
+    const onLoaded = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration)
+      syncSession()
+    }
     const onError = () => {
       setPlaying(false)
       setLoading(false)
@@ -149,7 +156,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     }
     const listeners: [string, () => void][] = [
       ['timeupdate', onTime], ['seeked', onSeeked], ['play', onPlay], ['playing', onPlaying], ['waiting', onWaiting],
-      ['pause', onPause], ['ended', onEnded], ['error', onError], ['loadedmetadata', syncSession], ['ratechange', syncSession],
+      ['pause', onPause], ['ended', onEnded], ['error', onError], ['loadedmetadata', onLoaded], ['durationchange', onLoaded], ['ratechange', syncSession],
     ]
     for (const [name, listener] of listeners) audio.addEventListener(name, listener)
 
@@ -194,8 +201,10 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     setLoading(true)
     setCue(next)
     setPosition(startSec)
+    setDuration(episode.durationSec)
     audio.volume = 1
     if (audio.src !== episode.audioUrl) audio.src = episode.audioUrl
+    audio.playbackRate = rateRef.current
     const fail = () => {
       setLoading(false)
       setError('点一下播放按钮开始')
@@ -234,6 +243,51 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     const audio = audioRef.current
     if (!audio || !cueRef.current) return
     audio.currentTime = Math.max(0, audio.currentTime - SKIP_BACK)
+    setPosition(audio.currentTime)
+  }, [])
+
+  const forward = useCallback(() => {
+    const audio = audioRef.current
+    const current = cueRef.current
+    if (!audio || !current) return
+    const limit = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : current.episode.durationSec
+    const target = Math.min(limit, audio.currentTime + SKIP_FORWARD)
+    if (current.endSec !== null && target > current.endSec) {
+      cueRef.current = { ...current, endSec: null }
+      setCueState(cueRef.current)
+    }
+    audio.currentTime = target
+    setPosition(target)
+  }, [])
+
+  const seek = useCallback((seconds: number, autoplay = false) => {
+    const audio = audioRef.current
+    const current = cueRef.current
+    if (!audio || !current) return
+    const limit = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : current.episode.durationSec
+    const target = Math.max(0, Math.min(seconds, limit))
+    // Seeking from the full player lifts any chapter stop boundary so listening continues naturally.
+    if (current.endSec !== null && (target < current.startSec || target >= current.endSec - 0.25)) {
+      cueRef.current = { ...current, endSec: null }
+      setCueState(cueRef.current)
+    }
+    setFinished(false)
+    setPosition(target)
+    if (audio.readyState >= 1) {
+      audio.currentTime = target
+    } else {
+      audio.addEventListener('loadedmetadata', () => { audio.currentTime = target }, { once: true })
+    }
+    if (autoplay && audio.paused) {
+      setError('')
+      void audio.play().catch(() => setError('点一下播放按钮开始'))
+    }
+  }, [])
+
+  const setRate = useCallback((nextRate: number) => {
+    rateRef.current = nextRate
+    setRateState(nextRate)
+    if (audioRef.current) audioRef.current.playbackRate = nextRate
   }, [])
 
   const close = useCallback(() => {
@@ -241,6 +295,7 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
     setCue(null)
     setFinished(false)
     setLoading(false)
+    setDuration(0)
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = null
       navigator.mediaSession.playbackState = 'none'
@@ -248,5 +303,5 @@ export function usePlayer(nextOf: (cue: Cue) => Cue | null) {
   }, [])
 
   const next = cue ? nextOf(cue) : null
-  return { cue, playing, loading, finished, position, error, next, play, toggle, back, close }
+  return { cue, playing, loading, finished, position, duration, rate, error, next, play, toggle, back, forward, seek, setRate, close }
 }
