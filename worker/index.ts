@@ -17,6 +17,8 @@ interface Env {
 
 /** Keep in step with RELAY in src/analytics.ts. */
 const RELAY = '/stardust'
+const AUDIO_PATH = /^\/api\/audio\/([0-9a-f]{24})\/?$/
+let audioUrlMap: Map<string, string> | null = null
 // The PostHog project's region: us.i.posthog.com / us-assets.i.posthog.com, or the eu- equivalents.
 const API_HOST = 'us.i.posthog.com'
 const ASSET_HOST = 'us-assets.i.posthog.com'
@@ -110,9 +112,65 @@ async function checkForEpisodes(env: Env) {
   console.log(`Started a deploy for ${names(pending)} (${reason})`)
 }
 
+async function episodeAudioUrl(env: Env, episodeId: string): Promise<string | null> {
+  if (!audioUrlMap) {
+    const raw = await liveAtlas(env)
+    const atlas = JSON.parse(raw) as { episodes?: { id: string; audioUrl?: string | null }[] }
+    audioUrlMap = new Map()
+    for (const ep of atlas.episodes ?? []) {
+      if (ep.id && ep.audioUrl) audioUrlMap.set(ep.id, ep.audioUrl)
+    }
+  }
+  return audioUrlMap.get(episodeId) ?? null
+}
+
+/**
+ * Same-origin streaming relay for this show's own episode audio (used exclusively by the pure-frontend
+ * MP4 clip exporter, since Xiaoyuzhou's tracking redirect omits Access-Control-Allow-Origin).
+ */
+async function relayAudio(request: Request, env: Env, url: URL, episodeId: string): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } })
+  }
+  const origin = request.headers.get('Origin')
+  const fetchSite = request.headers.get('Sec-Fetch-Site')
+  if ((origin && origin !== url.origin) || fetchSite === 'cross-site') {
+    return new Response('Forbidden', { status: 403 })
+  }
+  const target = await episodeAudioUrl(env, episodeId)
+  if (!target) return new Response('Not found', { status: 404 })
+
+  // Bypass the tracking redirect hop directly to media.xyzcdn.net when present for lower latency.
+  const direct = target.replace(/^https:\/\/dts-api\.xiaoyuzhoufm\.com\/track\/[^/]+\/[^/]+\//, 'https://')
+  const upstreamHeaders = new Headers({ 'User-Agent': 'Mozilla/5.0 (compatible; Beiershuo/1.0)' })
+  const range = request.headers.get('Range')
+  if (range) upstreamHeaders.set('Range', range)
+
+  let upstream = await fetch(direct, { method: request.method, headers: upstreamHeaders, redirect: 'follow' })
+  if (!upstream.ok && direct !== target) {
+    upstream = await fetch(target, { method: request.method, headers: upstreamHeaders, redirect: 'follow' })
+  }
+  if (!upstream.ok && upstream.status !== 206) {
+    return new Response('Upstream audio unavailable', { status: 502 })
+  }
+  const headers = new Headers({
+    'Content-Type': upstream.headers.get('Content-Type') || 'audio/mp4',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=3600',
+    'X-Robots-Tag': 'noindex, nofollow',
+  })
+  for (const name of ['Content-Length', 'Content-Range', 'ETag']) {
+    const val = upstream.headers.get(name)
+    if (val) headers.set(name, val)
+  }
+  return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers })
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
+    const audioMatch = AUDIO_PATH.exec(url.pathname)
+    if (audioMatch) return relayAudio(request, env, url, audioMatch[1])
     if (url.pathname !== RELAY && !url.pathname.startsWith(`${RELAY}/`)) return env.ASSETS.fetch(request)
     const path = url.pathname.slice(RELAY.length) + url.search
     // The SDK's lazily loaded pieces and remote config come from the assets host; events go to the API host.

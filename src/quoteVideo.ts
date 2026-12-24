@@ -209,17 +209,40 @@ export async function prepareQuoteScene(spec: QuoteVideoSpec): Promise<PreparedS
   }
 }
 
-function activeIndexAt(cues: LyricCue[], absSec: number): number {
-  let activeIdx = 0
+/** Smooth continuous focus index (e.g. 2.0 → 3.0 across a silky 0.56s ease window around each cue change). */
+function continuousFocus(cues: LyricCue[], absSec: number): number {
+  if (cues.length <= 1) return 0
+  let idx = 0
   for (let i = 0; i < cues.length; i += 1) {
-    if (absSec >= cues[i].startSec - 0.1) activeIdx = i
+    if (absSec >= cues[i].startSec - 0.24) idx = i
   }
-  return activeIdx
+  // Ease smoothly into `idx` over a 0.56s window centered around `cues[idx].startSec - 0.04`
+  if (idx > 0) {
+    const transStart = cues[idx].startSec - 0.24
+    const transDur = 0.56
+    if (absSec < transStart + transDur) {
+      const t = Math.min(1, Math.max(0, (absSec - transStart) / transDur))
+      // Quintic smootherstep for ultra-silky deceleration
+      const ease = t * t * t * (t * (t * 6 - 15) + 10)
+      return (idx - 1) + ease
+    }
+  }
+  return idx
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0))
+  return t * t * (3 - 2 * t)
 }
 
 /**
- * Draw smoothly scrolling karaoke lyrics onto an isolated offscreen canvas and alpha-mask its top
- * and bottom edges with `destination-in`, so lines dissolve cleanly into ANY background without seams.
+ * Draw cinema-grade scrolling lyrics onto an isolated offscreen canvas with continuous floating-point
+ * focus interpolation: sub-pixel ctx.scale(), silky opacity/blur/glow transitions with zero discrete
+ * jumps, and seamless `destination-in` alpha feathering against any background.
  */
 function paintScrollingLyrics(
   targetCtx: CanvasRenderingContext2D,
@@ -233,22 +256,25 @@ function paintScrollingLyrics(
     focusRatio?: number
     blurDistant?: boolean
     activeColor: string
-    pastColor: string
-    futureColor: string
-    farColor?: string
+    pastAlpha?: number
+    futureAlpha?: number
+    farAlpha?: number
     activeShadow?: string
     activeBarColor?: string
   },
 ) {
   const { width: W, height: H, cues, wrapped, fontSize, font, lyricsLayer } = scene
-  const { stageTop, stageBottom, x, align = 'left', focusRatio = 0.46, blurDistant = false } = opts
+  const {
+    stageTop, stageBottom, x, align = 'left', focusRatio = 0.46, blurDistant = false,
+    pastAlpha = 0.34, futureAlpha = 0.48, farAlpha = 0.2,
+  } = opts
   const stageH = Math.max(40, stageBottom - stageTop)
   const stageMid = stageTop + stageH * focusRatio
   const lineH = Math.round(fontSize * 1.56)
-  const blockGap = Math.round(fontSize * 0.78)
+  const blockGap = Math.round(fontSize * 0.84)
   const family = lyricFontFamily(font)
 
-  const activeIdx = activeIndexAt(cues, absSec)
+  const focusPos = continuousFocus(cues, absSec)
   const blockHeights = wrapped.map(lines => lines.length * lineH + blockGap)
   const blockCenters: number[] = []
   let accY = 0
@@ -257,16 +283,11 @@ function paintScrollingLyrics(
     accY += blockHeights[i]
   }
 
-  let focusY = blockCenters[activeIdx] ?? 0
-  if (activeIdx + 1 < cues.length) {
-    const nextStart = cues[activeIdx + 1].startSec
-    const lead = 0.36
-    if (absSec > nextStart - lead) {
-      const t = Math.min(1, Math.max(0, (absSec - (nextStart - lead)) / lead))
-      const ease = t * t * (3 - 2 * t)
-      focusY = blockCenters[activeIdx] + (blockCenters[activeIdx + 1] - blockCenters[activeIdx]) * ease
-    }
-  }
+  // Continuously interpolate scroll anchor Y between neighboring block centers
+  const lo = Math.max(0, Math.min(cues.length - 1, Math.floor(focusPos)))
+  const hi = Math.max(0, Math.min(cues.length - 1, Math.ceil(focusPos)))
+  const frac = focusPos - lo
+  const focusY = blockCenters[lo] + (blockCenters[hi] - blockCenters[lo]) * frac
 
   const lctx = lyricsLayer.getContext('2d')!
   lctx.clearRect(0, 0, W, H)
@@ -277,41 +298,61 @@ function paintScrollingLyrics(
   for (let i = 0; i < cues.length; i += 1) {
     const lines = wrapped[i]
     const blockH = lines.length * lineH
-    if (cursorY + blockH >= stageTop - 48 && cursorY <= stageBottom + 48) {
-      const distIdx = Math.abs(i - activeIdx)
-      const isActive = i === activeIdx
-      const isPast = i < activeIdx
-      const scale = isActive ? 1 : distIdx === 1 ? 0.92 : 0.88
-      const drawSize = Math.round(fontSize * scale)
-      const drawLineH = Math.round(drawSize * 1.56)
+    if (cursorY + blockH >= stageTop - 60 && cursorY <= stageBottom + 60) {
+      const signedD = i - focusPos
+      const absD = Math.abs(signedD)
+      const activeStrength = 1 - smoothstep(0, 1.0, absD)
+
+      // Continuous sub-pixel scale (never rounds font size -> zero kerning pop!)
+      const scale = 0.90 + 0.10 * (1 - smoothstep(0, 1.25, absD))
+
+      // Continuous opacity curve: bright active -> soft neighbor -> gentle distant fade
+      let alpha: number
+      if (signedD < 0) {
+        // Past lines drifting upward
+        const nearPast = 1 - (1 - pastAlpha) * smoothstep(0, 1.0, absD)
+        alpha = nearPast * (1 - 0.65 * smoothstep(1.1, 2.5, absD))
+      } else {
+        // Upcoming lines approaching into focus
+        const nearFuture = 1 - (1 - futureAlpha) * smoothstep(0, 1.0, absD)
+        const farMix = smoothstep(1.0, 2.2, absD)
+        alpha = nearFuture * (1 - farMix) + farAlpha * farMix
+      }
+
+      // Continuous depth-of-field blur (0px while in focus -> smooth ramp up to 3.8px)
+      const blurPx = blurDistant ? smoothstep(0.55, 2.4, absD) * 3.8 : 0
+
+      // Slight vertical parallax lift when entering focus
+      const centerAnchorY = cursorY + blockH / 2
 
       lctx.save()
-      lctx.font = `${isActive ? 700 : 500} ${drawSize}px ${family}`
-      lctx.fillStyle = isActive
-        ? opts.activeColor
-        : distIdx >= 2 && opts.farColor
-          ? opts.farColor
-          : isPast
-            ? opts.pastColor
-            : opts.futureColor
-      if (isActive && opts.activeShadow) {
+      lctx.globalAlpha = clamp01(alpha)
+      lctx.translate(x, centerAnchorY)
+      lctx.scale(scale, scale)
+      lctx.font = `600 ${fontSize}px ${family}`
+      lctx.fillStyle = opts.activeColor
+      if (opts.activeShadow && activeStrength > 0.04) {
         lctx.shadowColor = opts.activeShadow
-        lctx.shadowBlur = 22
+        lctx.shadowBlur = 24 * activeStrength
       }
-      if (blurDistant && distIdx >= 2 && 'filter' in lctx) {
-        lctx.filter = distIdx === 2 ? 'blur(2.2px)' : 'blur(4px)'
+      if (blurPx > 0.15 && 'filter' in lctx) {
+        lctx.filter = `blur(${blurPx.toFixed(2)}px)`
       }
-      if (isActive && opts.activeBarColor && align === 'left') {
+      if (opts.activeBarColor && align === 'left' && activeStrength > 0.04) {
         lctx.save()
         lctx.shadowBlur = 0
+        lctx.filter = 'none'
+        lctx.globalAlpha = clamp01(activeStrength)
         lctx.fillStyle = opts.activeBarColor
+        const barH = Math.max(8, (blockH - 12) * (0.4 + 0.6 * activeStrength))
         lctx.beginPath()
-        lctx.roundRect(x - 20, cursorY + 8, 4, blockH - 12, 2)
+        lctx.roundRect(-20, -barH / 2, 4, barH, 2)
         lctx.fill()
         lctx.restore()
       }
+      const startLocalY = -blockH / 2 + fontSize
       lines.forEach((line, lIdx) => {
-        lctx.fillText(line, x, cursorY + drawSize + lIdx * drawLineH)
+        lctx.fillText(line, 0, startLocalY + lIdx * lineH)
       })
       lctx.restore()
     }
@@ -322,8 +363,8 @@ function paintScrollingLyrics(
   lctx.save()
   lctx.globalCompositeOperation = 'destination-in'
   const mask = lctx.createLinearGradient(0, stageTop, 0, stageBottom)
-  const topFeather = focusRatio < 0.35 ? 0.06 : Math.min(0.22, 84 / stageH)
-  const botFeather = Math.min(0.26, 108 / stageH)
+  const topFeather = focusRatio < 0.35 ? 0.07 : Math.min(0.22, 88 / stageH)
+  const botFeather = Math.min(0.28, 114 / stageH)
   mask.addColorStop(0, 'rgba(0,0,0,0)')
   mask.addColorStop(topFeather, 'rgba(0,0,0,1)')
   mask.addColorStop(1 - botFeather, 'rgba(0,0,0,1)')
@@ -488,7 +529,7 @@ function drawEditorialCover(
   ctx.fillStyle = palette.muted
   ctx.fillText(totalText, pad + curW, timeY)
 
-  // 5. Scrolling lyrics with depth-of-field blur on distant upcoming lines!
+  // 5. Scrolling lyrics with silky continuous depth-of-field transitions!
   const stageTop = timeY + 18
   const stageBottom = H - (scene.showWave ? 124 : 76)
   paintScrollingLyrics(ctx, scene, absSec, {
@@ -498,9 +539,9 @@ function drawEditorialCover(
     focusRatio: 0.24,
     blurDistant: true,
     activeColor: palette.active,
-    pastColor: palette.muted,
-    futureColor: palette.muted,
-    farColor: palette.far,
+    pastAlpha: 0.32,
+    futureAlpha: 0.46,
+    farAlpha: 0.2,
   })
 
   // Optional delicate waveform + footer watermark
@@ -582,9 +623,9 @@ function drawNebula(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
     x: pad + 8,
     blurDistant: true,
     activeColor: '#f8f2e6',
-    pastColor: 'rgba(228, 216, 195, 0.34)',
-    futureColor: 'rgba(228, 216, 195, 0.54)',
-    farColor: 'rgba(228, 216, 195, 0.24)',
+    pastAlpha: 0.32,
+    futureAlpha: 0.5,
+    farAlpha: 0.22,
     activeShadow: `${tint}88`,
   })
 
@@ -674,8 +715,9 @@ function drawPaper(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
     stageBottom,
     x: pad + 18,
     activeColor: '#1e1a16',
-    pastColor: 'rgba(38, 33, 27, 0.28)',
-    futureColor: 'rgba(38, 33, 27, 0.44)',
+    pastAlpha: 0.26,
+    futureAlpha: 0.42,
+    farAlpha: 0.18,
     activeBarColor: seal,
   })
 
@@ -745,45 +787,64 @@ function drawCinema(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed
   ctx.textAlign = 'right'
   ctx.fillText(`●  ${timeLabel(absSec)}`, W - pad, barH / 2)
 
-  const activeIdx = activeIndexAt(cues, absSec)
-  const activeCue = cues[activeIdx]
-  const sinceStart = Math.max(0, absSec - activeCue.startSec)
-  const enterAlpha = Math.min(1, sinceStart / 0.32)
-  const enterLift = (1 - enterAlpha) * 10
-  const lines = wrapped[activeIdx] ?? []
+  // Continuous dual-layer cinematic cross-fade between consecutive subtitles
+  const focusPos = continuousFocus(cues, absSec)
   const lineH = Math.round(fontSize * 1.62)
-  const totalH = lines.length * lineH
   const midY = H * 0.51
   const family = lyricFontFamily(font)
 
   ctx.textAlign = 'center'
   ctx.textBaseline = 'alphabetic'
 
-  if (activeIdx > 0) {
-    const prevLines = wrapped[activeIdx - 1]
-    const prevLine = prevLines[prevLines.length - 1]
+  const lo = Math.max(0, Math.min(cues.length - 1, Math.floor(focusPos)))
+  const hi = Math.max(0, Math.min(cues.length - 1, Math.ceil(focusPos)))
+  const indices = lo === hi ? [lo] : [lo, hi]
+
+  for (const idx of indices) {
+    const signedD = idx - focusPos
+    const absD = Math.abs(signedD)
+    const alpha = 1 - smoothstep(0, 1, absD)
+    if (alpha <= 0.02) continue
+    const lines = wrapped[idx] ?? []
+    const totalH = lines.length * lineH
+    const driftY = signedD * 28
+    const blurPx = smoothstep(0.15, 1, absD) * 4.5
+
     ctx.save()
-    ctx.font = `400 ${Math.round(fontSize * 0.62)}px ${family}`
-    ctx.fillStyle = 'rgba(217, 205, 184, 0.24)'
-    ctx.fillText(prevLine, W / 2, midY - totalH / 2 - 36)
+    ctx.globalAlpha = clamp01(alpha)
+    ctx.font = `600 ${fontSize}px ${family}`
+    ctx.fillStyle = '#faf4e8'
+    ctx.shadowColor = 'rgba(232, 196, 141, 0.34)'
+    ctx.shadowBlur = 24 * alpha
+    if (blurPx > 0.15 && 'filter' in ctx) ctx.filter = `blur(${blurPx.toFixed(2)}px)`
+    const startY = midY - totalH / 2 + fontSize + driftY
+    lines.forEach((line, lIdx) => {
+      ctx.fillText(line, W / 2, startY + lIdx * lineH)
+    })
     ctx.restore()
   }
 
-  ctx.save()
-  ctx.font = `600 ${fontSize}px ${family}`
-  ctx.fillStyle = `rgba(250, 244, 232, ${enterAlpha.toFixed(3)})`
-  ctx.shadowColor = 'rgba(232, 196, 141, 0.32)'
-  ctx.shadowBlur = 26
-  const startY = midY - totalH / 2 + fontSize + enterLift
-  lines.forEach((line, idx) => {
-    ctx.fillText(line, W / 2, startY + idx * lineH)
-  })
-  ctx.restore()
+  // Quiet previous-sentence whisper above when settled on a sentence
+  const settledIdx = Math.round(focusPos)
+  if (settledIdx > 0) {
+    const settleAlpha = (1 - Math.abs(settledIdx - focusPos) * 2) * 0.24
+    if (settleAlpha > 0.02) {
+      const prevLines = wrapped[settledIdx - 1]
+      const curH = (wrapped[settledIdx]?.length ?? 1) * lineH
+      ctx.save()
+      ctx.globalAlpha = clamp01(settleAlpha)
+      ctx.font = `400 ${Math.round(fontSize * 0.6)}px ${family}`
+      ctx.fillStyle = '#d9cdb8'
+      ctx.fillText(prevLines[prevLines.length - 1], W / 2, midY - curH / 2 - 42)
+      ctx.restore()
+    }
+  }
 
   if (scene.showWave) {
+    const curH = (wrapped[settledIdx]?.length ?? 1) * lineH
     const pulseW = 48 + level * 110
     ctx.fillStyle = 'rgba(232, 196, 141, 0.55)'
-    ctx.fillRect((W - pulseW) / 2, midY + totalH / 2 + 42, pulseW, 2)
+    ctx.fillRect((W - pulseW) / 2, midY + curH / 2 + 42, pulseW, 2)
   }
 
   ctx.fillStyle = 'rgba(241, 227, 200, 0.14)'
@@ -898,9 +959,9 @@ function drawVinyl(ctx: CanvasRenderingContext2D, scene: PreparedScene, elapsed:
     align: 'center',
     blurDistant: true,
     activeColor: '#faf2e6',
-    pastColor: 'rgba(224, 210, 192, 0.3)',
-    futureColor: 'rgba(224, 210, 192, 0.5)',
-    farColor: 'rgba(224, 210, 192, 0.22)',
+    pastAlpha: 0.28,
+    futureAlpha: 0.48,
+    farAlpha: 0.2,
     activeShadow: 'rgba(224, 190, 138, 0.45)',
   })
 
@@ -975,8 +1036,8 @@ async function fetchEpisodeAudio(
   if (!episode.audioUrl) throw new Error('这一期暂无公开音频源')
 
   onProgress(4, '正在获取原声音频…')
-  const response = await fetch(episode.audioUrl, { signal, mode: 'cors' })
-  if (!response.ok) throw new Error('音频获取失败，请稍后再试')
+  const response = await fetch(`/api/audio/${encodeURIComponent(episode.id)}`, { signal, credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`音频获取失败（HTTP ${response.status}），请稍后再试`)
 
   const total = Number(response.headers.get('content-length') || 0)
   const reader = response.body?.getReader()
