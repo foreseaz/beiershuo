@@ -60,9 +60,15 @@ jobs:
           echo "$SERIF_SHA256  $SERIF_FONT" | sha256sum -c -
 
       - name: Sync and export
+        env:
+          TRANSCRIPTS_URL: ${{ secrets.TRANSCRIPTS_URL }}
+          TRANSCRIPTS_ADMIN_TOKEN: ${{ secrets.TRANSCRIPTS_ADMIN_TOKEN }}
         run: |
           .venv/bin/python -m pipeline sync
           .venv/bin/python -m pipeline export --serif-font "$SERIF_FONT"
+          if [ -n "$TRANSCRIPTS_URL" ] && [ -n "$TRANSCRIPTS_ADMIN_TOKEN" ]; then
+            .venv/bin/python -m pipeline transcripts
+          fi
 
       - name: Check against the live site
         id: check

@@ -69,6 +69,10 @@ def parser():
     export.add_argument("--serif-font", type=Path, help="Source Han Serif / Noto Serif SC file to subset")
     export.add_argument("--no-fonts", action="store_true")
 
+    tr = commands.add_parser("transcripts", help="Build compact lazy-loaded transcript & insights bundle")
+    tr.add_argument("--output", type=Path, default=ROOT / "public/data/v1/captions.bin")
+    tr.add_argument("--atlas", type=Path, default=ROOT / "public/data/v1/atlas.json")
+
     check = commands.add_parser("check", help="Compare an exported atlas with the live site before publishing")
     check.add_argument("--atlas", type=Path, default=ROOT / "public/data/v1/atlas.json")
     check.add_argument("--live", default=f"{WORKERS_DEV}/data/v1/atlas.json",
@@ -218,6 +222,10 @@ def main(argv=None):
                 from .portraits import run as fetch_portraits
 
                 return fetch_portraits(args.content_dir, ROOT / "public", refresh=args.refresh)
+            elif args.command == "transcripts":
+                from .transcripts import run as build_transcripts
+
+                return build_transcripts(store, args.content_dir, args.output, args.atlas)
             elif args.command == "status":
                 return status_command(store)
             else:

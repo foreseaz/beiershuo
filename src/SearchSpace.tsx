@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Clapperboard, CornerDownLeft, Search, Users, X } from 'lucide-react'
+import { BookOpen, Clapperboard, CornerDownLeft, Quote, Search, Users, X } from 'lucide-react'
 import {
   dayLabel, episodeLabel, shortTitle, timeLabel,
   type Atlas, type Entity, type EntityKind, type Episode, type Moment, type Topic,
@@ -7,6 +7,7 @@ import {
 import { track } from './analytics'
 import { Portrait } from './Visual'
 import { useDialog, useKeyboardViewport } from './dialog'
+import { getLoadedBundle, loadTranscriptBundle, searchAllTranscripts, type TranscriptBundle, type TranscriptHit } from './transcripts'
 
 type Props = {
   atlas: Atlas
@@ -17,6 +18,7 @@ type Props = {
   onIndex: (kind: EntityKind) => void
   onMoment: (moment: Moment) => void
   onEpisode: (id: string) => void
+  onQuote: (episodeId: string, startSec: number) => void
   onClose: () => void
 }
 
@@ -25,11 +27,12 @@ type Item =
   | { type: 'entity'; key: string; entity: Entity; episodes: number; topic?: Topic; by?: string }
   | { type: 'episode'; key: string; episode: Episode; chapters: number }
   | { type: 'moment'; key: string; moment: Moment; episode: Episode }
+  | { type: 'quote'; key: string; hit: TranscriptHit; episode: Episode }
 type Group = { id: string; title: string; items: Item[]; total: number }
 
 /** Everyday words people bring to the show; each one has results. */
 const SUGGESTED = ['内耗', '讨好', '拖延', '孤独', '安全感', '羞耻', '配得感', '迷茫', '边界感', '低精力', '亲密关系', '自责']
-const LIMITS: Record<string, number> = { topic: 7, concept: 6, person: 5, book: 5, film: 3, episode: 4, moment: 6 }
+const LIMITS: Record<string, number> = { topic: 7, concept: 6, person: 5, book: 5, film: 3, episode: 4, moment: 6, quote: 6 }
 const GROUPS: { id: string; title: string }[] = [
   { id: 'topic', title: '主题' },
   { id: 'concept', title: '小主题' },
@@ -38,6 +41,7 @@ const GROUPS: { id: string; title: string }[] = [
   { id: 'film', title: '影片与节目' },
   { id: 'episode', title: '单集' },
   { id: 'moment', title: '章节' },
+  { id: 'quote', title: '原话片段' },
 ]
 
 const fold = (text: string) => text.normalize('NFKC').replace(/[\s·・•‧\-—_.,'’]/g, '').toLowerCase()
@@ -67,16 +71,30 @@ function Marked({ text, query }: { text: string; query: string }) {
  * Search: a quiet sheet over the map. Empty, it offers the seven topics, a few everyday words and the indexes;
  * typing lists topics, sub-topics, people, books, films, episodes and chapters in groups, best match first.
  */
-export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onIndex, onMoment, onEpisode, onClose }: Props) {
+export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onIndex, onMoment, onEpisode, onQuote, onClose }: Props) {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const [bundle, setBundle] = useState<TranscriptBundle | null>(() => getLoadedBundle())
+  const [bundleLoading, setBundleLoading] = useState(() => !getLoadedBundle())
   const dialog = useRef<HTMLDialogElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
   useDialog(dialog)
   useKeyboardViewport(dialog)
   const needle = fold(query)
+
+  // Lazily load the full-show transcript bundle once search opens so every spoken line is searchable locally.
+  useEffect(() => {
+    if (bundle) return
+    let live = true
+    setBundleLoading(true)
+    loadTranscriptBundle()
+      .then(loaded => { if (live) setBundle(loaded) })
+      .catch(() => { /* keep metadata search working even if captions bundle fails */ })
+      .finally(() => { if (live) setBundleLoading(false) })
+    return () => { live = false }
+  }, [bundle])
 
   const entities = atlas.entities ?? []
   const byId = useMemo(() => new Map(entities.map(item => [item.id, item])), [entities])
@@ -138,11 +156,26 @@ export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onInde
         rank: (direct ? 2 : 1) * 1e12 + Date.parse(episode.publishedAt) / 1000 - moment.startSec / 1e6,
       })
     }
+    // Spoken transcript lines across all episodes (pure client-side instant search).
+    let quoteTotal = 0
+    if (bundle && query.trim().length >= 2) {
+      const searched = searchAllTranscripts(bundle, query, episodes, 24)
+      quoteTotal = searched.total
+      searched.hits.forEach((hit, idx) => {
+        const episode = episodes.get(hit.episodeId)
+        if (!episode) return
+        found.get('quote')!.push({
+          item: { type: 'quote', key: hit.key, hit, episode },
+          rank: 1000 - idx,
+        })
+      })
+    }
     return GROUPS.map(group => {
       const all = found.get(group.id)!.sort((a, b) => b.rank - a.rank).map(entry => entry.item)
-      return { ...group, total: all.length, items: expanded.has(group.id) ? all : all.slice(0, LIMITS[group.id]) }
-    }).filter(group => group.total > 0)
-  }, [needle, atlas, entities, byId, topicById, starCount, episodes, expanded])
+      const total = group.id === 'quote' ? Math.max(all.length, quoteTotal) : all.length
+      return { ...group, total, items: expanded.has(group.id) ? all : all.slice(0, LIMITS[group.id]) }
+    }).filter(group => group.items.length > 0)
+  }, [needle, query, atlas, entities, byId, topicById, starCount, episodes, expanded, bundle])
 
   const flat = useMemo(() => groups.flatMap(group => group.items), [groups])
   const related = useMemo(() => needle
@@ -175,6 +208,7 @@ export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onInde
     if (item.type === 'topic') onTopic(item.topic.id)
     else if (item.type === 'moment') onMoment(item.moment)
     else if (item.type === 'episode') onEpisode(item.episode.id)
+    else if (item.type === 'quote') onQuote(item.hit.episodeId, item.hit.startSec)
     else if (item.entity.kind === 'concept' && item.entity.topic) onStar(item.entity.id)
     else onEntity(item.entity)
   }
@@ -216,6 +250,10 @@ export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onInde
       lead = <span className="search-lead search-lead--time">{timeLabel(item.moment.startSec)}</span>
       name = <Marked text={item.moment.title} query={query} />
       sub = `${episodeLabel(item.episode)} · ${shortTitle(item.episode)}`
+    } else if (item.type === 'quote') {
+      lead = <span className="search-lead search-lead--quote"><Quote size={14} strokeWidth={1.6} /></span>
+      name = <Marked text={item.hit.text} query={query} />
+      sub = `${episodeLabel(item.episode)} · ${timeLabel(item.hit.startSec)} · ${shortTitle(item.episode)}`
     } else {
       const { entity } = item
       if (entity.kind === 'person') lead = <span className="search-lead"><Portrait entity={entity} size={32} /></span>
@@ -262,8 +300,8 @@ export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onInde
             value={query}
             onChange={event => setQuery(event.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="搜一个词、一个人、一本书"
-            aria-label="搜索主题、人物、书和章节"
+            placeholder="搜一个词、一个人、一本书，或任意一句原话"
+            aria-label="搜索主题、人物、书、章节和原话"
             autoComplete="off"
             spellCheck={false}
             enterKeyHint="search"
@@ -316,13 +354,17 @@ export function SearchSpace({ atlas, episodes, onTopic, onStar, onEntity, onInde
             <section className="search-group" key={group.id} aria-label={group.title}>
               <p className="search-label">{group.title}<span>{group.total}</span></p>
               {group.items.map(row)}
-              {group.total > group.items.length && (
+              {group.items.length < (group.id === 'quote' ? Math.min(group.total, 24) : group.total) && (
                 <button className="search-more" type="button" onClick={() => setExpanded(previous => new Set(previous).add(group.id))}>
-                  显示全部 {group.total} 个{group.title}
+                  {group.id === 'quote' ? `展开更多原话片段（共命中 ${group.total} 处）` : `显示全部 ${group.total} 个${group.title}`}
                 </button>
               )}
             </section>
           ))}
+
+          {needle && bundleLoading && query.trim().length >= 2 && (
+            <p className="search-label search-loading-note">正在载入全集逐字稿索引…</p>
+          )}
 
           {needle && !groups.length && (
             <div className="search-empty">

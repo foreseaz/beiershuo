@@ -54,9 +54,20 @@ export type EpisodeShare = {
   lit: string[]
 }
 
+export type QuoteShare = {
+  kind: 'quote'
+  episode: Episode
+  tint: string
+  quote: string
+  startSec: number
+  endSec: number
+  chapterTitle?: string
+}
+
 export type ShareSubject =
   | { kind: 'entity'; entity: Entity; tint: string; maker?: string }
   | EpisodeShare
+  | QuoteShare
   | SiteShare
 
 type CardInput = {
@@ -318,6 +329,10 @@ export async function renderShareCard({ subject, url, episodes, moments }: CardI
     const still = await renderGalaxyStill({ nebulae, stars: subject.stars, threads: subject.threads, episode }, W, HERO).catch(() => null)
     if (subject.kind === 'site') drawSite(canvas.getContext('2d')!, subject, nebulae, still)
     else drawEpisode(canvas.getContext('2d')!, subject, nebulae, still)
+    return png()
+  }
+  if (subject.kind === 'quote') {
+    drawQuote(canvas, subject)
     return png()
   }
   const blocks = entity ? blocksFor(entity, episodes, moments) : []
@@ -812,6 +827,97 @@ export async function renderShareCard({ subject, url, episodes, moments }: CardI
     paintBand(ctx, H, '扫码打开单集')
   }
 
+  /** A quote card from the lyrics player: luminous Songti quote over the night sky, with a QR straight to that second. */
+  function drawQuote(target: HTMLCanvasElement, share: QuoteShare) {
+    const measure = target.getContext('2d')!
+    const textWidth = W - PAD * 2 - 20
+    const len = share.quote.length
+    const fontSize = len <= 55 ? 56 : len <= 105 ? 48 : len <= 165 ? 42 : 36
+    const lineHeight = Math.round(fontSize * 1.72)
+    measure.font = `600 ${fontSize}px ${SERIF}`
+    spacing(measure, '2.2px')
+    const quoteLines = wrap(measure, share.quote, textWidth, 14)
+
+    const quoteHeight = quoteLines.length * lineHeight
+    const headerH = 310
+    const sourceH = share.chapterTitle ? 210 : 165
+    const contentH = headerH + quoteHeight + sourceH + FOOT + 90
+    const H = Math.round(Math.min(MAX_H, Math.max(MIN_H, contentH)))
+    target.height = H
+    const ctx = target.getContext('2d')!
+    ctx.textBaseline = 'alphabetic'
+    paintSky(ctx, H)
+
+    // Soft secondary nebula wash behind the quote.
+    const wash = ctx.createRadialGradient(W * 0.24, H * 0.44, 0, W * 0.24, H * 0.44, 620)
+    wash.addColorStop(0, `${tint}34`)
+    wash.addColorStop(0.55, `${tint}10`)
+    wash.addColorStop(1, `${tint}00`)
+    ctx.fillStyle = wash
+    ctx.fillRect(0, 0, W, H)
+
+    // Masthead
+    ctx.font = `400 22px ${SERIF}`
+    spacing(ctx, '8px')
+    ctx.fillStyle = MUTED
+    ctx.fillText('贝儿说 · 次要人生', PAD, 114)
+
+    const badge = `${episodeLabel(share.episode)} · ${timeLabel(share.startSec)}`
+    ctx.font = `400 22px ${SERIF}`
+    spacing(ctx, '3px')
+    const badgeW = ctx.measureText(badge).width
+    ctx.fillStyle = tint
+    ctx.beginPath()
+    ctx.arc(W - PAD - badgeW - 20, 107, 6, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = SOFT
+    ctx.fillText(badge, W - PAD - badgeW, 114)
+
+    // Center the quote vertically in the middle stage.
+    const stageTop = 180
+    const stageBottom = H - FOOT - 190
+    const quoteStartY = Math.max(290, Math.round(stageTop + (stageBottom - stageTop - quoteHeight) * 0.46) + fontSize)
+
+    // Giant ornamental opening quote mark
+    ctx.save()
+    ctx.font = `600 180px ${SERIF}`
+    ctx.fillStyle = `${tint}38`
+    ctx.fillText('“', PAD - 18, quoteStartY - fontSize - 6)
+    ctx.restore()
+
+    // Quote text
+    ctx.save()
+    ctx.font = `600 ${fontSize}px ${SERIF}`
+    spacing(ctx, '2.2px')
+    ctx.fillStyle = IVORY
+    ctx.shadowColor = `${tint}44`
+    ctx.shadowBlur = 28
+    quoteLines.forEach((line, idx) => {
+      ctx.fillText(line, PAD + 8, quoteStartY + idx * lineHeight)
+    })
+    ctx.restore()
+
+    // Divider & episode attribution
+    const ruleY = quoteStartY + (quoteLines.length - 1) * lineHeight + 66
+    ctx.fillStyle = tint
+    ctx.fillRect(PAD + 8, ruleY, 72, 2.5)
+
+    let metaY = ruleY + 54
+    ctx.font = `600 28px ${SERIF}`
+    spacing(ctx, '1.5px')
+    ctx.fillStyle = SOFT
+    ctx.fillText(fit(ctx, `${episodeLabel(share.episode)} · ${shortTitle(share.episode)}`, W - PAD * 2 - 16), PAD + 8, metaY)
+    if (share.chapterTitle) {
+      metaY += 42
+      ctx.font = `400 22px ${SERIF}`
+      spacing(ctx, '1px')
+      ctx.fillStyle = MUTED
+      ctx.fillText(fit(ctx, `${timeLabel(share.startSec)} · ${share.chapterTitle}`, W - PAD * 2 - 16), PAD + 8, metaY)
+    }
+
+    paintBand(ctx, H, '扫码直达这一句')
+  }
+
   /** The star map across the top HERO px, its lower edge fading into the card; without WebGL, soft glows instead.
    * Returns where each nebula landed. */
   function paintHero(ctx: CanvasRenderingContext2D, nebulae: Nebula[], still: GalaxyStill | null) {
@@ -925,7 +1031,7 @@ export async function renderShareCard({ subject, url, episodes, moments }: CardI
     band.addColorStop(1, 'rgba(74, 90, 166, 0)')
     ctx.fillStyle = band
     ctx.fillRect(0, 0, W, H)
-    const id = subject.kind === 'episode' ? subject.episode.id : subject.kind === 'entity' ? subject.entity.id : 'site'
+    const id = subject.kind === 'episode' || subject.kind === 'quote' ? subject.episode.id : subject.kind === 'entity' ? subject.entity.id : 'site'
     const random = seeded([...id].reduce((sum, character) => sum * 31 + character.charCodeAt(0), 7) >>> 0)
     for (let i = 0; i < 360; i += 1) {
       const x = random() * W

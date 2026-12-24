@@ -9,9 +9,7 @@
  *   subsets, check, deploy, curation issue). GitHub's own schedule proved unreliable, so the timer lives here.
  */
 
-import { handleTranscriptRequest, type TranscriptEnv } from './transcripts'
-
-interface Env extends TranscriptEnv {
+interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> }
   /** Fine-grained GitHub token for this repository only, with Actions read and write. Set as a Worker secret. */
   GITHUB_TOKEN?: string
@@ -100,7 +98,6 @@ async function checkForEpisodes(env: Env) {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname.startsWith('/api/transcripts/')) return handleTranscriptRequest(request, env, url)
     if (url.pathname !== RELAY && !url.pathname.startsWith(`${RELAY}/`)) return env.ASSETS.fetch(request)
     const path = url.pathname.slice(RELAY.length) + url.search
     // The SDK's lazily loaded pieces and remote config come from the assets host; events go to the API host.

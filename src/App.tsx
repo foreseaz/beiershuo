@@ -32,7 +32,15 @@ type ThreadInfo = { id: string; from: string; to: string; episodeId: string; fro
 
 function readUrl() {
   const params = new URLSearchParams(window.location.search)
-  return { topic: params.get('topic') ?? '', star: params.get('star') ?? '', moment: params.get('moment') ?? '', episode: params.get('episode') ?? '' }
+  const rawT = params.get('t')
+  const t = rawT !== null && /^\d+$/.test(rawT) ? Number(rawT) : null
+  return {
+    topic: params.get('topic') ?? '',
+    star: params.get('star') ?? '',
+    moment: params.get('moment') ?? '',
+    episode: params.get('episode') ?? '',
+    t,
+  }
 }
 
 const episodePath = (id: string) => `/?${new URLSearchParams({ episode: id })}`
@@ -143,9 +151,10 @@ export function App() {
   const [shared, setShared] = useState<{ subject: ShareSubject; path: string } | null>(null)
   const [momentId, setMomentId] = useState(() => readUrl().moment)
   // The episode whose card is open, and the one under the pointer on the rail; either lights its sub-topics.
-  const [episodeId, setEpisodeId] = useState(() => readUrl().episode)
+  const [episodeId, setEpisodeId] = useState(() => readUrl().t === null ? readUrl().episode : '')
   const [previewEpisode, setPreviewEpisode] = useState<string | null>(null)
-  const [lyricsEpisodeId, setLyricsEpisodeId] = useState('')
+  const [lyricsEpisodeId, setLyricsEpisodeId] = useState(() => readUrl().t !== null ? readUrl().episode : '')
+  const [lyricsInitialTime, setLyricsInitialTime] = useState<number | null>(() => readUrl().t)
   const [panel, setPanel] = useState<Panel>(null)
   const [route, setRoute] = useState(() => parseRoute(window.location.pathname))
   const reducedMotion = useReducedMotion()
@@ -448,14 +457,15 @@ export function App() {
   const entity = route && 'id' in route ? atlas.entities?.find(item => item.kind === route.kind && item.id === route.id) : undefined
   const index = route && 'index' in route ? route.index : null
   const lyricsEpisode = lyricsEpisodeId ? episodes.get(lyricsEpisodeId) ?? null : null
-  const openLyrics = (episode?: Episode, autoPlay = false) => {
+  const openLyrics = (episode?: Episode, autoPlay = false, startSec?: number) => {
     const target = episode ?? player.cue?.episode ?? timeline[0]
     if (!target) return
     setPanel(null)
+    setLyricsInitialTime(startSec ?? null)
     setLyricsEpisodeId(target.id)
     track('lyrics_player_opened', { episode: episodeLabel(target), title: shortTitle(target) })
-    if (autoPlay && player.cue?.episode.id !== target.id) {
-      listen(cueFor(target, 0, shortTitle(target), true))
+    if (autoPlay && (startSec !== undefined || player.cue?.episode.id !== target.id)) {
+      listen(cueFor(target, startSec ?? 0, shortTitle(target), true))
     }
   }
   const playing = player.cue?.momentId ? moments.get(player.cue.momentId) : undefined
@@ -572,22 +582,33 @@ export function App() {
       </nav>
       {panel === 'search' && (
         <SearchSpace atlas={atlas} episodes={episodes} onTopic={focusNebula} onStar={selectStar} onEntity={openEntity} onIndex={openIndex}
-          onMoment={selectMoment} onEpisode={selectEpisode} onClose={closePanel} />
+          onMoment={selectMoment} onEpisode={selectEpisode}
+          onQuote={(epId, sec) => {
+            const target = episodes.get(epId)
+            if (target) openLyrics(target, true, sec)
+          }}
+          onClose={closePanel} />
       )}
       {lyricsEpisode && (
         <LyricsPlayer
           episode={lyricsEpisode}
           episodes={timeline}
+          episodesById={episodes}
           stars={galaxy.episodeStars.get(lyricsEpisode.id) ?? []}
           topics={topics}
           entities={entities}
           player={player}
           reducedMotion={reducedMotion}
-          onSelectEpisode={ep => setLyricsEpisodeId(ep.id)}
+          initialTime={lyricsInitialTime}
+          onSelectEpisode={ep => { setLyricsInitialTime(null); setLyricsEpisodeId(ep.id) }}
           onPlayAt={(ep, startSec, title) => listen(cueFor(ep, startSec, title ?? shortTitle(ep), true))}
-          onStar={id => { setLyricsEpisodeId(''); selectStar(id) }}
-          onShare={shareEpisode}
-          onClose={() => setLyricsEpisodeId('')}
+          onStar={id => { setLyricsEpisodeId(''); setLyricsInitialTime(null); selectStar(id) }}
+          onShareEpisode={shareEpisode}
+          onShareQuote={(subject, path, trigger) => {
+            trigger.focus({ preventScroll: true })
+            setShared({ subject, path })
+          }}
+          onClose={() => { setLyricsEpisodeId(''); setLyricsInitialTime(null) }}
         />
       )}
       {shared && <ShareDialog {...shared} episodes={episodes} moments={moments} onClose={closeShare} />}

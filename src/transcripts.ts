@@ -1,209 +1,236 @@
 /**
- * Client-side loader and sentence-level lyrics builder for `/api/transcripts/:episodeId`.
- * Transcripts are fetched in ~10-minute pages from the Worker (backed by Podnebu's private R2 via
- * Service Binding) and cached in memory for the current session so scrolling and scrubbing feel instant.
+ * Pure-frontend lazy-loaded transcript & insight bundle (`/data/v1/captions.bin`).
+ *
+ * Loaded on demand only when the listener opens Search or the Lyrics Player — never on initial page load.
+ * Contains all episodes' real 0.1s-aligned lyric lines, minute-by-minute topic ribbons, in-body entity
+ * mentions, and cross-episode echoes in a single ~1 MB masked-gzip binary (~25ms decode in browser).
  */
 
-export type TranscriptLine = [startMs: number, endMs: number, text: string, speaker: string]
+import type { Episode } from './domain'
 
-export type TranscriptPage = {
-  index: number
-  total: number
-  from: number
-  until: number
-  lines: TranscriptLine[]
+type RawLine = [startDs: number, durDs: number, text: string, speakerIdx?: number]
+
+type RawEcho = {
+  ep: string
+  fromSec: number
+  toSec: number
+  terms: string[]
+  quote: string
+}
+
+type RawBundle = {
+  v: 1
+  t: string[]
+  e: Record<string, RawLine[]>
+  s: Record<string, Record<string, string>>
+  r: Record<string, number[]>
+  m: Record<string, [entityId: string, startSec: number, count: number][]>
+  x: Record<string, RawEcho[]>
 }
 
 export type LyricCue = {
   id: string
-  pageIndex: number
+  index: number
   startSec: number
   endSec: number
   text: string
   speaker: string
-  /** Whether this line begins a new spoken paragraph from the source transcript. */
+  /** True when this line starts after a noticeable pause or speaker switch (visual breathing room). */
   paragraphStart: boolean
 }
 
-export type TranscriptErrorCode = 'not_found' | 'rate_limited' | 'daily_limit' | 'unavailable'
+export type BodyMention = {
+  entityId: string
+  startSec: number
+  count: number
+}
 
-export class TranscriptError extends Error {
-  code: TranscriptErrorCode
-  retryAfter?: number
-  constructor(code: TranscriptErrorCode, message: string, retryAfter?: number) {
-    super(message)
-    this.code = code
-    this.retryAfter = retryAfter
+export type EpisodeEcho = {
+  targetEpisodeId: string
+  fromSec: number
+  toSec: number
+  terms: string[]
+  quote: string
+}
+
+export type TranscriptHit = {
+  key: string
+  episodeId: string
+  startSec: number
+  endSec: number
+  text: string
+  contextBefore: string
+  contextAfter: string
+}
+
+export type TranscriptBundle = {
+  topics: string[]
+  episodes: Record<string, RawLine[]>
+  speakers: Record<string, Record<string, string>>
+  ribbons: Record<string, number[]>
+  bodyMentions: Record<string, [string, number, number][]>
+  echoes: Record<string, RawEcho[]>
+}
+
+const BUNDLE_URL = '/data/v1/captions.bin'
+const MAGIC = [0x42, 0x53, 0x30, 0x31] // "BS01"
+const KEY_SUFFIX = new TextEncoder().encode('beiershuo!v1')
+const DIALOGUE_TITLE = /对话|对谈|访谈|嘉宾|连麦/
+
+let loadedBundle: TranscriptBundle | null = null
+let loadingPromise: Promise<TranscriptBundle> | null = null
+const lyricCache = new Map<string, { cues: LyricCue[]; showSpeakers: boolean }>()
+
+export function getLoadedBundle(): TranscriptBundle | null {
+  return loadedBundle
+}
+
+async function decodeBundle(buffer: ArrayBuffer): Promise<TranscriptBundle> {
+  const bytes = new Uint8Array(buffer)
+  if (bytes.length < 12 || MAGIC.some((b, i) => bytes[i] !== b)) {
+    throw new Error('逐字稿数据包格式有误')
+  }
+  const key = new Uint8Array(4 + KEY_SUFFIX.length)
+  key.set(bytes.subarray(4, 8), 0)
+  key.set(KEY_SUFFIX, 4)
+  const payload = new Uint8Array(bytes.length - 8)
+  const klen = key.length
+  for (let i = 0; i < payload.length; i += 1) {
+    payload[i] = bytes[i + 8] ^ key[i % klen]
+  }
+  const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream('gzip'))
+  const raw = await new Response(stream).json() as RawBundle
+  if (raw.v !== 1 || !raw.e) throw new Error('逐字稿数据包版本不兼容')
+  return {
+    topics: raw.t ?? [],
+    episodes: raw.e,
+    speakers: raw.s ?? {},
+    ribbons: raw.r ?? {},
+    bodyMentions: raw.m ?? {},
+    echoes: raw.x ?? {},
   }
 }
 
-const pageCache = new Map<string, Map<number, TranscriptPage>>()
-const inflight = new Map<string, Promise<TranscriptPage>>()
-
-export function getCachedPages(episodeId: string): Map<number, TranscriptPage> {
-  return pageCache.get(episodeId) ?? new Map()
+export function loadTranscriptBundle(): Promise<TranscriptBundle> {
+  if (loadedBundle) return Promise.resolve(loadedBundle)
+  if (loadingPromise) return loadingPromise
+  loadingPromise = (async () => {
+    const response = await fetch(BUNDLE_URL, { credentials: 'same-origin' })
+    if (!response.ok) throw new Error('逐字稿暂时无法载入')
+    const bundle = await decodeBundle(await response.arrayBuffer())
+    loadedBundle = bundle
+    return bundle
+  })().catch(error => {
+    loadingPromise = null
+    throw error
+  })
+  return loadingPromise
 }
 
-export function findCachedPageForTime(episodeId: string, seconds: number): TranscriptPage | null {
-  const map = pageCache.get(episodeId)
-  if (!map || !map.size) return null
-  const ms = seconds * 1000
-  const sorted = [...map.values()].sort((a, b) => a.index - b.index)
-  for (const page of sorted) {
-    if (ms >= page.from - 500 && ms <= page.until + 500) return page
+/** Build and cache real-timestamp LyricCues for one episode. */
+export function getEpisodeLyrics(bundle: TranscriptBundle, episodeId: string, episodeTitle: string): {
+  cues: LyricCue[]
+  showSpeakers: boolean
+} {
+  const cached = lyricCache.get(episodeId)
+  if (cached) return cached
+  const rows = bundle.episodes[episodeId] ?? []
+  const names = bundle.speakers[episodeId] ?? {}
+  const hasNamed = Object.keys(names).length > 0
+  const isDialogue = DIALOGUE_TITLE.test(episodeTitle)
+  const distinctSpk = new Set<number>()
+  for (const row of rows) {
+    if (row.length >= 4 && typeof row[3] === 'number') distinctSpk.add(row[3])
   }
-  // Timestamp in a gap between two loaded adjacent pages: land on the next page.
-  for (let i = 0; i < sorted.length - 1; i += 1) {
-    if (sorted[i + 1].index === sorted[i].index + 1 && ms > sorted[i].until && ms < sorted[i + 1].from) {
-      return sorted[i + 1]
+  const showSpeakers = hasNamed || (isDialogue && distinctSpk.size > 1)
+
+  const cues: LyricCue[] = rows.map((row, idx) => {
+    const startSec = row[0] / 10
+    const endSec = (row[0] + row[1]) / 10
+    const spkIdx = row.length >= 4 && typeof row[3] === 'number' ? row[3] : null
+    const speaker = showSpeakers && spkIdx !== null ? (names[String(spkIdx)] || `说话人 ${spkIdx + 1}`) : ''
+    const prev = idx > 0 ? rows[idx - 1] : null
+    const prevEndSec = prev ? (prev[0] + prev[1]) / 10 : 0
+    const prevSpk = prev && prev.length >= 4 && typeof prev[3] === 'number' ? prev[3] : null
+    const gap = startSec - prevEndSec
+    const paragraphStart = idx === 0 || gap >= 2.2 || (showSpeakers && spkIdx !== prevSpk)
+    return {
+      id: `${episodeId}-${idx}`,
+      index: idx,
+      startSec,
+      endSec,
+      text: row[2],
+      speaker,
+      paragraphStart,
     }
-  }
-  return null
+  })
+
+  const result = { cues, showSpeakers }
+  lyricCache.set(episodeId, result)
+  return result
 }
 
-function storePage(episodeId: string, page: TranscriptPage) {
-  let map = pageCache.get(episodeId)
-  if (!map) {
-    map = new Map()
-    pageCache.set(episodeId, map)
-  }
-  map.set(page.index, page)
+export function getEpisodeRibbon(bundle: TranscriptBundle, episodeId: string): (string | null)[] {
+  const bins = bundle.ribbons[episodeId] ?? []
+  return bins.map(idx => (idx >= 0 && idx < bundle.topics.length ? bundle.topics[idx] : null))
 }
 
-export async function fetchTranscriptPage(
-  episodeId: string,
-  query: { page: number } | { at: number },
-  signal?: AbortSignal,
-): Promise<TranscriptPage> {
-  if ('page' in query) {
-    const cached = pageCache.get(episodeId)?.get(query.page)
-    if (cached) return cached
-  } else {
-    const cached = findCachedPageForTime(episodeId, query.at)
-    if (cached) return cached
-  }
-
-  const key = 'page' in query ? `${episodeId}:p:${query.page}` : `${episodeId}:at:${Math.floor(query.at)}`
-  const existing = inflight.get(key)
-  if (existing) return existing
-
-  const param = 'page' in query ? `page=${query.page}` : `at=${Math.max(0, Math.floor(query.at))}`
-  const promise = (async () => {
-    const response = await fetch(`/api/transcripts/${encodeURIComponent(episodeId)}?${param}`, {
-      signal,
-      credentials: 'same-origin',
-    })
-    if (!response.ok) {
-      let body: { error?: string; retryAfter?: number } = {}
-      try { body = await response.json() as typeof body } catch { /* plain error */ }
-      if (response.status === 404) throw new TranscriptError('not_found', '这一期暂时还没有逐字稿')
-      if (response.status === 429) {
-        const retry = body.retryAfter || Number(response.headers.get('Retry-After')) || 60
-        const msg = body.error === 'daily_limit'
-          ? '今天的逐字稿阅读次数已达上限，明天再来继续听'
-          : `翻阅太快了，约 ${Math.min(retry, 60)} 秒后再试`
-        throw new TranscriptError(body.error === 'daily_limit' ? 'daily_limit' : 'rate_limited', msg, retry)
-      }
-      throw new TranscriptError('unavailable', '逐字稿暂时无法载入，请稍后再试')
-    }
-    const page = await response.json() as TranscriptPage
-    storePage(episodeId, page)
-    return page
-  })()
-
-  inflight.set(key, promise)
-  try {
-    return await promise
-  } finally {
-    inflight.delete(key)
-  }
+export function getEpisodeBodyMentions(bundle: TranscriptBundle, episodeId: string): BodyMention[] {
+  return (bundle.bodyMentions[episodeId] ?? []).map(([entityId, startSec, count]) => ({ entityId, startSec, count }))
 }
 
-const GENERIC_SPEAKER = /^说话人 \d+$/
+export function getEpisodeEchoes(bundle: TranscriptBundle, episodeId: string): EpisodeEcho[] {
+  return (bundle.echoes[episodeId] ?? []).map(item => ({
+    targetEpisodeId: item.ep,
+    fromSec: item.fromSec,
+    toSec: item.toSec,
+    terms: item.terms,
+    quote: item.quote,
+  }))
+}
 
 /**
- * Split a transcript paragraph (~10–25s, 80–200 chars) into lyric-length sentences with proportional
- * timestamps so the active line advances smoothly as the host speaks, like synced lyrics.
+ * Instant client-side full-text search across all 58 episodes (~10-20ms).
+ * Keeps up to 2 hits per episode (newest episodes first) so results stay diverse and scannable.
  */
-function splitSentences(text: string): string[] {
-  const clean = text.trim()
-  if (clean.length <= 44) return [clean]
-  const raw = clean.match(/[^。！？!?]+[。！？!?]*["”」』）)]*/g) ?? [clean]
-  const parts: string[] = []
-  for (const piece of raw) {
-    const trimmed = piece.trim()
-    if (!trimmed) continue
-    // Merge very short fragments into the previous sentence unless it is already long.
-    if (parts.length > 0 && trimmed.length < 14 && parts[parts.length - 1].length + trimmed.length <= 54) {
-      parts[parts.length - 1] += trimmed
-    } else if (trimmed.length > 68 && /[，,；;]/.test(trimmed)) {
-      // Gently break very long run-on ASR sentences near the middle comma so each lyric line breathes.
-      const mid = Math.floor(trimmed.length / 2)
-      let splitAt = -1
-      let bestDist = Infinity
-      for (let i = 16; i < trimmed.length - 14; i += 1) {
-        if ('，,；;'.includes(trimmed[i])) {
-          const dist = Math.abs(i - mid)
-          if (dist < bestDist) {
-            bestDist = dist
-            splitAt = i + 1
-          }
-        }
-      }
-      if (splitAt > 0) {
-        parts.push(trimmed.slice(0, splitAt).trim(), trimmed.slice(splitAt).trim())
-      } else {
-        parts.push(trimmed)
-      }
-    } else {
-      parts.push(trimmed)
-    }
-  }
-  return parts.length ? parts : [clean]
-}
+export function searchAllTranscripts(
+  bundle: TranscriptBundle,
+  rawQuery: string,
+  episodes: Map<string, Episode>,
+  limit = 24,
+): { hits: TranscriptHit[]; total: number } {
+  const needle = rawQuery.trim().toLowerCase()
+  if (needle.length < 2) return { hits: [], total: 0 }
 
-/**
- * Build ordered lyric cues from one or more loaded transcript pages.
- * Hides generic "说话人 N" tags on solo episodes so monologues read cleanly like verse.
- */
-export function buildLyricCues(pages: TranscriptPage[], episodeTitle: string): { cues: LyricCue[]; showSpeakers: boolean } {
-  const sorted = [...pages].sort((a, b) => a.index - b.index)
-  const isDialogueTitle = /对话|对谈|访谈|嘉宾|连麦/.test(episodeTitle)
-  const speakerCounts = new Map<string, number>()
-  let hasNamedSpeaker = false
-  for (const page of sorted) {
-    for (const [, , , speaker] of page.lines) {
-      if (!speaker) continue
-      speakerCounts.set(speaker, (speakerCounts.get(speaker) ?? 0) + 1)
-      if (!GENERIC_SPEAKER.test(speaker)) hasNamedSpeaker = true
-    }
-  }
-  // Show speaker labels when speakers have real names, or when a dialogue episode has multiple speakers.
-  const showSpeakers = hasNamedSpeaker || (isDialogueTitle && speakerCounts.size > 1)
+  // Order episodes newest first.
+  const orderedIds = [...episodes.values()]
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
+    .map(ep => ep.id)
 
-  const cues: LyricCue[] = []
-  for (const page of sorted) {
-    page.lines.forEach(([startMs, endMs, text, speaker], lineIndex) => {
-      const sentences = splitSentences(text)
-      const totalWeight = sentences.reduce((sum, item) => sum + Math.max(1, item.length), 0)
-      const span = Math.max(400, endMs - startMs)
-      let offset = 0
-      sentences.forEach((sentence, sIndex) => {
-        const weight = Math.max(1, sentence.length)
-        const sStart = startMs + (span * offset) / totalWeight
-        offset += weight
-        const sEnd = sIndex === sentences.length - 1 ? endMs : startMs + (span * offset) / totalWeight
-        cues.push({
-          id: `${page.index}-${lineIndex}-${sIndex}`,
-          pageIndex: page.index,
-          startSec: sStart / 1000,
-          endSec: Math.max(sStart + 300, sEnd) / 1000,
-          text: sentence,
-          speaker: showSpeakers ? speaker : '',
-          paragraphStart: sIndex === 0,
+  const hits: TranscriptHit[] = []
+  let total = 0
+
+  for (const epId of orderedIds) {
+    const rows = bundle.episodes[epId]
+    if (!rows) continue
+    let perEpisode = 0
+    for (let i = 0; i < rows.length; i += 1) {
+      const text = rows[i][2]
+      if (!text.toLowerCase().includes(needle)) continue
+      total += 1
+      if (perEpisode < 2 && hits.length < limit) {
+        perEpisode += 1
+        hits.push({
+          key: `q-${epId}-${i}`,
+          episodeId: epId,
+          startSec: rows[i][0] / 10,
+          endSec: (rows[i][0] + rows[i][1]) / 10,
+          text,
+          contextBefore: i > 0 ? rows[i - 1][2] : '',
+          contextAfter: i + 1 < rows.length ? rows[i + 1][2] : '',
         })
-      })
-    })
+      }
+    }
   }
-  return { cues, showSpeakers }
+  return { hits, total }
 }

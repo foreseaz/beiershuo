@@ -1,29 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
-  ArrowUpRight, Captions, ChevronDown, ChevronLeft, ChevronRight, Compass, ListMusic, Pause, Play,
-  RotateCcw, RotateCw, Search, Share2, X,
+  ArrowUpRight, Captions, ChevronDown, ChevronLeft, ChevronRight, Compass, Film, Image as ImageIcon,
+  ListMusic, Pause, Play, RotateCcw, RotateCw, Scissors, Search, Share2, Sparkles, X,
 } from 'lucide-react'
 import { dayLabel, episodeLabel, shortTitle, timeLabel, type Entity, type Episode, type Topic } from './domain'
 import { useDialog, useDialogExit } from './dialog'
 import { XiaoyuzhouIcon } from './platforms'
 import type { usePlayer } from './player'
+import { QuoteVideoDialog } from './QuoteVideoDialog'
+import type { QuoteShare } from './shareCard'
 import {
-  buildLyricCues, fetchTranscriptPage, findCachedPageForTime, getCachedPages, TranscriptError,
-  type LyricCue, type TranscriptPage,
+  getEpisodeBodyMentions, getEpisodeEchoes, getEpisodeLyrics, getEpisodeRibbon, getLoadedBundle,
+  loadTranscriptBundle, type LyricCue, type TranscriptBundle,
 } from './transcripts'
 
 type Props = {
   episode: Episode
   episodes: Episode[]
+  episodesById: Map<string, Episode>
   stars: string[]
   topics: Topic[]
   entities: Map<string, Entity>
   player: ReturnType<typeof usePlayer>
   reducedMotion: boolean
+  initialTime?: number | null
   onSelectEpisode: (episode: Episode) => void
   onPlayAt: (episode: Episode, startSec: number, title?: string) => void
   onStar: (id: string) => void
-  onShare: (episode: Episode, trigger: HTMLButtonElement) => void
+  onShareEpisode: (episode: Episode, trigger: HTMLButtonElement) => void
+  onShareQuote: (share: QuoteShare, path: string, trigger: HTMLButtonElement) => void
   onClose: () => void
 }
 
@@ -32,22 +37,19 @@ const RATES = [1, 1.25, 1.5, 2, 0.8] as const
 type MobileTab = 'lyrics' | 'chapters' | 'episodes'
 
 export function LyricsPlayer({
-  episode, episodes, stars, topics, entities, player, reducedMotion,
-  onSelectEpisode, onPlayAt, onStar, onShare, onClose,
+  episode, episodes, episodesById, stars, topics, entities, player, reducedMotion, initialTime,
+  onSelectEpisode, onPlayAt, onStar, onShareEpisode, onShareQuote, onClose,
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const lineRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const ignoreScrollUntil = useRef(0)
+  const appliedInitialTime = useRef(false)
   const { leaving, close } = useDialogExit(onClose)
   useDialog(dialog)
 
-  const [pagesMap, setPagesMap] = useState<Map<number, TranscriptPage>>(() => new Map(getCachedPages(episode.id)))
-  const [totalPages, setTotalPages] = useState<number>(() => {
-    const cached = [...getCachedPages(episode.id).values()][0]
-    return cached?.total ?? 0
-  })
-  const [loadingPage, setLoadingPage] = useState(false)
+  const [bundle, setBundle] = useState<TranscriptBundle | null>(() => getLoadedBundle())
+  const [loading, setLoading] = useState(() => !getLoadedBundle())
   const [error, setError] = useState('')
   const [following, setFollowing] = useState(true)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -58,107 +60,80 @@ export function LyricsPlayer({
   const [scrubbing, setScrubbing] = useState<number | null>(null)
   const [showSidebar, setShowSidebar] = useState(true)
 
+  // Quote selection & video export state
+  const [clipMode, setClipMode] = useState(false)
+  const [clipAnchor, setClipAnchor] = useState<number | null>(null)
+  const [clipRange, setClipRange] = useState<[number, number] | null>(null)
+  const [videoOpen, setVideoOpen] = useState(false)
+
   const isThisEpisodePlaying = player.cue?.episode.id === episode.id
-  const livePosition = isThisEpisodePlaying ? player.position : 0
+  const livePosition = isThisEpisodePlaying ? player.position : (initialTime ?? 0)
   const displayPosition = scrubbing ?? livePosition
   const totalDuration = (isThisEpisodePlaying && player.duration > 0 ? player.duration : episode.durationSec) || 1
 
+  const topicById = useMemo(() => new Map(topics.map(item => [item.id, item])), [topics])
+  const colorOf = useCallback((topicId: string | undefined) => topicById.get(topicId ?? '')?.color ?? '#9fb0ff', [topicById])
+
   const tint = useMemo(() => {
     const first = entities.get(stars[0] ?? '')
-    return topics.find(item => item.id === first?.topic)?.color ?? '#9fb0ff'
-  }, [entities, stars, topics])
+    return colorOf(first?.topic)
+  }, [colorOf, entities, stars])
 
-  const loadedPages = useMemo(
-    () => [...pagesMap.values()].sort((a, b) => a.index - b.index),
-    [pagesMap],
-  )
-
-  const { cues } = useMemo(() => buildLyricCues(loadedPages, episode.title), [loadedPages, episode.title])
-
-  // Load a transcript page into component state.
-  const loadPage = useCallback(async (query: { page: number } | { at: number }, silent = false, signal?: AbortSignal) => {
-    if (!silent) {
-      setLoadingPage(true)
-      setError('')
+  // Lazily load the full-show transcript & insights bundle once.
+  const ensureBundle = useCallback(() => {
+    if (getLoadedBundle()) {
+      setBundle(getLoadedBundle())
+      setLoading(false)
+      return
     }
-    try {
-      const page = await fetchTranscriptPage(episode.id, query, signal)
-      setTotalPages(page.total)
-      setPagesMap(prev => {
-        if (prev.has(page.index)) return prev
-        const next = new Map(prev)
-        next.set(page.index, page)
-        return next
-      })
-      return page
-    } catch (err) {
-      if ((err as Error).name === 'AbortError') return null
-      if (!silent) {
-        setError(err instanceof TranscriptError ? err.message : '逐字稿暂时无法载入')
-      }
-      return null
-    } finally {
-      if (!silent) setLoadingPage(false)
-    }
-  }, [episode.id])
-
-  // Reset state and load the page matching the current timestamp when switching episodes.
-  useEffect(() => {
-    const controller = new AbortController()
-    const cached = new Map(getCachedPages(episode.id))
-    setPagesMap(cached)
-    const firstCached = [...cached.values()][0]
-    setTotalPages(firstCached?.total ?? 0)
+    setLoading(true)
     setError('')
+    loadTranscriptBundle()
+      .then(loaded => setBundle(loaded))
+      .catch(err => setError((err as Error).message || '逐字稿暂时无法载入'))
+      .finally(() => setLoading(false))
+  }, [])
+
+  useEffect(() => {
+    ensureBundle()
+  }, [ensureBundle])
+
+  // Clear per-episode UI states when switching episodes.
+  useEffect(() => {
     setFollowing(true)
     setLyricQuery('')
     setSearchOpen(false)
-    const startAt = player.cue?.episode.id === episode.id ? player.position : 0
-    void loadPage({ at: startAt }, false, controller.signal)
-    return () => controller.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setClipMode(false)
+    setClipAnchor(null)
+    setClipRange(null)
+    setVideoOpen(false)
   }, [episode.id])
 
-  // Ensure the page covering live playback position is loaded, and silently prefetch the next page
-  // ~25s before the current page ends so 10-minute transitions feel seamless.
-  useEffect(() => {
-    if (!isThisEpisodePlaying) return
-    const covered = findCachedPageForTime(episode.id, livePosition)
-    if (!covered) {
-      if (!loadingPage && !error) void loadPage({ at: livePosition }, false)
-      return
-    }
-    if (!pagesMap.has(covered.index)) {
-      setPagesMap(prev => {
-        const next = new Map(prev)
-        next.set(covered.index, covered)
-        return next
-      })
-      setTotalPages(covered.total)
-    }
-    const ms = livePosition * 1000
-    if (player.playing && covered.index + 1 < covered.total && ms >= covered.until - 25_000 && !pagesMap.has(covered.index + 1)) {
-      void loadPage({ page: covered.index + 1 }, true)
-    }
-  }, [episode.id, isThisEpisodePlaying, livePosition, player.playing, pagesMap, loadingPage, error, loadPage])
+  const { cues } = useMemo(() => {
+    if (!bundle) return { cues: [] as LyricCue[] }
+    return getEpisodeLyrics(bundle, episode.id, episode.title)
+  }, [bundle, episode.id, episode.title])
 
-  // Active lyric cue index.
+  const ribbon = useMemo(() => (bundle ? getEpisodeRibbon(bundle, episode.id) : []), [bundle, episode.id])
+  const bodyMentions = useMemo(() => (bundle ? getEpisodeBodyMentions(bundle, episode.id) : []), [bundle, episode.id])
+  const echoes = useMemo(() => (bundle ? getEpisodeEchoes(bundle, episode.id) : []), [bundle, episode.id])
+
+  // Active lyric cue index (exact 0.1s ASR alignment).
   const activeCueIndex = useMemo(() => {
-    if (!cues.length || !isThisEpisodePlaying) return -1
+    if (!cues.length) return -1
+    if (!isThisEpisodePlaying && initialTime == null) return -1
     let found = -1
     for (let i = 0; i < cues.length; i += 1) {
-      if (cues[i].startSec <= displayPosition + 0.18) found = i
+      if (cues[i].startSec <= displayPosition + 0.15) found = i
       else break
     }
-    if (found >= 0 && displayPosition > cues[found].endSec + 4 && found === cues.length - 1) {
-      return -1
-    }
+    if (found >= 0 && displayPosition > cues[found].endSec + 4 && found === cues.length - 1) return -1
     return found
-  }, [cues, displayPosition, isThisEpisodePlaying])
+  }, [cues, displayPosition, isThisEpisodePlaying, initialTime])
 
   const activeCueId = activeCueIndex >= 0 ? cues[activeCueIndex].id : ''
 
-  // Active chapter index for the sidebar and transport bar.
+  // Active chapter & active topic from the minute-by-minute ribbon.
   const activeChapterIndex = useMemo(() => {
     let found = -1
     for (let i = 0; i < episode.chapters.length; i += 1) {
@@ -168,14 +143,18 @@ export function LyricsPlayer({
     return found
   }, [episode.chapters, displayPosition])
 
-  // Map each chapter to the first lyric cue at or after its startSec so chapter headings weave naturally into lyrics.
+  const activeRibbonTopic = useMemo(() => {
+    if (!ribbon.length) return null
+    const bin = Math.min(ribbon.length - 1, Math.max(0, Math.floor((displayPosition / totalDuration) * ribbon.length)))
+    const tid = ribbon[bin]
+    return tid ? topicById.get(tid) ?? null : null
+  }, [displayPosition, ribbon, topicById, totalDuration])
+
+  // Weave chapters cleanly before their corresponding lyric lines.
   const chapterBeforeCue = useMemo(() => {
     const map = new Map<string, { startSec: number; title: string }[]>()
     if (!cues.length || !episode.chapters.length) return map
-    const minSec = cues[0].startSec - 10
-    const maxSec = cues[cues.length - 1].endSec + 5
     for (const chapter of episode.chapters) {
-      if (chapter.startSec < minSec || chapter.startSec > maxSec) continue
       const target = cues.find(cue => cue.endSec >= chapter.startSec - 1)
       if (!target) continue
       const list = map.get(target.id)
@@ -190,18 +169,28 @@ export function LyricsPlayer({
     const el = lineRefs.current.get(cueId)
     if (!container || !el) return
     const targetTop = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight * 0.5
-    ignoreScrollUntil.current = Date.now() + (instant ? 120 : 650)
+    ignoreScrollUntil.current = Date.now() + (instant ? 140 : 650)
     container.scrollTo({
       top: Math.max(0, targetTop),
       behavior: instant || reducedMotion ? 'auto' : 'smooth',
     })
   }, [reducedMotion])
 
-  // Follow active lyric line automatically when `following` is on.
+  // Scroll straight to `initialTime` once cues load (e.g. opened from a `/?episode=...&t=...` deep link).
   useEffect(() => {
-    if (!following || !activeCueId || mobileTab !== 'lyrics' || lyricQuery.trim()) return
+    if (appliedInitialTime.current || initialTime == null || !cues.length) return
+    appliedInitialTime.current = true
+    const target = cues.find(cue => cue.endSec >= initialTime) ?? cues[0]
+    if (target) {
+      requestAnimationFrame(() => scrollToCue(target.id, true))
+    }
+  }, [cues, initialTime, scrollToCue])
+
+  // Follow active lyric line smoothly during playback.
+  useEffect(() => {
+    if (!following || !activeCueId || mobileTab !== 'lyrics' || lyricQuery.trim() || clipMode) return
     scrollToCue(activeCueId)
-  }, [activeCueId, following, mobileTab, lyricQuery, scrollToCue])
+  }, [activeCueId, following, mobileTab, lyricQuery, clipMode, scrollToCue])
 
   const onLyricsScroll = () => {
     if (Date.now() < ignoreScrollUntil.current) return
@@ -216,18 +205,15 @@ export function LyricsPlayer({
     } else {
       onPlayAt(episode, target, title ?? shortTitle(episode))
     }
-    if (!findCachedPageForTime(episode.id, target)) {
-      void loadPage({ at: target }, false)
-    }
-  }, [episode, isThisEpisodePlaying, loadPage, onPlayAt, player, totalDuration])
+  }, [episode, isThisEpisodePlaying, onPlayAt, player, totalDuration])
 
   const togglePlayback = useCallback(() => {
     if (isThisEpisodePlaying) {
       player.toggle()
     } else {
-      onPlayAt(episode, 0, shortTitle(episode))
+      onPlayAt(episode, initialTime ?? 0, shortTitle(episode))
     }
-  }, [episode, isThisEpisodePlaying, onPlayAt, player])
+  }, [episode, initialTime, isThisEpisodePlaying, onPlayAt, player])
 
   const stepChapter = (delta: -1 | 1) => {
     if (!episode.chapters.length) return
@@ -243,15 +229,83 @@ export function LyricsPlayer({
     player.setRate(RATES[(idx + 1) % RATES.length])
   }
 
-  // Keyboard shortcuts inside the immersive player.
+  // Quote clip selection logic: tap 1st line to anchor, tap 2nd line to select the range.
+  const handleLineClick = (cue: LyricCue) => {
+    if (!clipMode) {
+      jumpToTime(cue.startSec)
+      return
+    }
+    if (clipAnchor === null || (clipRange && clipRange[0] !== clipRange[1])) {
+      setClipAnchor(cue.index)
+      setClipRange([cue.index, cue.index])
+    } else {
+      const from = Math.min(clipAnchor, cue.index)
+      const to = Math.max(clipAnchor, cue.index)
+      setClipRange([from, to])
+      setClipAnchor(null)
+    }
+  }
+
+  const startClipAt = (cueIndex: number) => {
+    const endIdx = Math.min(cues.length - 1, cueIndex + 2)
+    setClipMode(true)
+    setClipAnchor(null)
+    setClipRange([cueIndex, endIdx])
+  }
+
+  const selectedCues = useMemo(() => {
+    if (!clipRange || !cues.length) return []
+    const [from, to] = clipRange
+    return cues.slice(Math.max(0, from), Math.min(cues.length, to + 1))
+  }, [clipRange, cues])
+
+  const selectedDuration = selectedCues.length
+    ? Math.max(1, Math.round(selectedCues[selectedCues.length - 1].endSec - selectedCues[0].startSec))
+    : 0
+
+  const selectedChapterTitle = useMemo(() => {
+    if (!selectedCues.length) return undefined
+    const at = selectedCues[0].startSec
+    let found: string | undefined
+    for (const ch of episode.chapters) {
+      if (ch.startSec <= at + 1) found = ch.title
+      else break
+    }
+    return found
+  }, [episode.chapters, selectedCues])
+
+  const triggerQuoteCard = (button: HTMLButtonElement) => {
+    if (!selectedCues.length) return
+    const text = selectedCues.map(c => c.text).join('')
+    const startSec = selectedCues[0].startSec
+    const endSec = selectedCues[selectedCues.length - 1].endSec
+    const path = `/?${new URLSearchParams({ episode: episode.id, t: String(Math.floor(startSec)) })}`
+    onShareQuote(
+      {
+        kind: 'quote',
+        episode,
+        tint: activeRibbonTopic?.color ?? tint,
+        quote: text,
+        startSec,
+        endSec,
+        chapterTitle: selectedChapterTitle,
+      },
+      path,
+      button,
+    )
+  }
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (videoOpen) return
       const target = event.target as HTMLElement | null
       const typing = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA'
       if (event.key === 'Escape') {
         event.preventDefault()
         if (pickerOpen) setPickerOpen(false)
         else if (searchOpen) { setSearchOpen(false); setLyricQuery('') }
+        else if (clipMode) { setClipMode(false); setClipRange(null); setClipAnchor(null) }
         else close()
         return
       }
@@ -269,7 +323,7 @@ export function LyricsPlayer({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [close, isThisEpisodePlaying, pickerOpen, player, searchOpen, togglePlayback])
+  }, [clipMode, close, isThisEpisodePlaying, pickerOpen, player, searchOpen, togglePlayback, videoOpen])
 
   const filteredEpisodes = useMemo(() => {
     const q = episodeFilter.trim().toLowerCase()
@@ -287,13 +341,8 @@ export function LyricsPlayer({
     return cues.filter(cue => cue.text.toLowerCase().includes(normalizedQuery))
   }, [cues, normalizedQuery])
 
-  const minLoadedIndex = loadedPages[0]?.index ?? 0
-  const maxLoadedIndex = loadedPages.at(-1)?.index ?? -1
-  const canLoadPrev = loadedPages.length > 0 && minLoadedIndex > 0
-  const canLoadNext = loadedPages.length > 0 && maxLoadedIndex >= 0 && maxLoadedIndex < totalPages - 1
   const currentChapter = activeChapterIndex >= 0 ? episode.chapters[activeChapterIndex] : null
-
-  const colorOf = (topicId: string | undefined) => topics.find(item => item.id === topicId)?.color ?? '#9fb0ff'
+  const activeTint = activeRibbonTopic?.color ?? tint
 
   const renderHighlighted = (text: string) => {
     if (!normalizedQuery) return text
@@ -314,7 +363,7 @@ export function LyricsPlayer({
       ref={dialog}
       className={`app-dialog lyrics-dialog${leaving ? ' is-leaving' : ''}`}
       aria-label={`逐字稿播放器 · ${episode.title}`}
-      style={{ '--lp-tint': tint } as CSSProperties}
+      style={{ '--lp-tint': activeTint } as CSSProperties}
       onCancel={event => { event.preventDefault(); close() }}
     >
       <div className="lp-backdrop" aria-hidden="true" />
@@ -345,7 +394,7 @@ export function LyricsPlayer({
                   type="search"
                   value={lyricQuery}
                   onChange={e => setLyricQuery(e.target.value)}
-                  placeholder="在已载入文稿中找一句话…"
+                  placeholder="在本集全部文稿中找一句话…"
                   autoFocus
                 />
                 <button type="button" className="icon-button lp-search-clear" aria-label="关闭搜索"
@@ -354,23 +403,42 @@ export function LyricsPlayer({
                 </button>
               </label>
             ) : (
-              <button type="button" className="lp-tool-btn" onClick={() => setSearchOpen(true)} title="在文稿中搜索">
+              <button type="button" className="lp-tool-btn" onClick={() => setSearchOpen(true)} title="在本集文稿中搜索">
                 <Search size={15} aria-hidden="true" /><span>搜句子</span>
               </button>
             )}
             <button
               type="button"
+              className={`lp-tool-btn${clipMode ? ' is-active' : ''}`}
+              onClick={() => {
+                if (clipMode) {
+                  setClipMode(false)
+                  setClipRange(null)
+                  setClipAnchor(null)
+                } else {
+                  const base = activeCueIndex >= 0 ? activeCueIndex : 0
+                  if (cues.length) startClipAt(base)
+                  else setClipMode(true)
+                  setMobileTab('lyrics')
+                }
+              }}
+              title="选句生成金句卡片或星空原声视频"
+            >
+              <Scissors size={15} aria-hidden="true" /><span>{clipMode ? '退出摘录' : '摘录分享'}</span>
+            </button>
+            <button
+              type="button"
               className={`lp-tool-btn lp-sidebar-toggle${showSidebar ? ' is-active' : ''}`}
               onClick={() => setShowSidebar(v => !v)}
-              title={showSidebar ? '隐藏章节栏' : '显示章节栏'}
+              title={showSidebar ? '隐藏侧栏' : '显示章节与回响'}
             >
-              <ListMusic size={15} aria-hidden="true" /><span>章节</span>
+              <ListMusic size={15} aria-hidden="true" /><span>目录</span>
             </button>
             <button
               type="button"
               className="lp-tool-btn"
-              onClick={event => onShare(episode, event.currentTarget)}
-              title="分享这一集"
+              onClick={event => onShareEpisode(episode, event.currentTarget)}
+              title="分享整期单集"
             >
               <Share2 size={15} aria-hidden="true" /><span>分享</span>
             </button>
@@ -394,7 +462,7 @@ export function LyricsPlayer({
           </button>
           <button type="button" role="tab" aria-selected={mobileTab === 'chapters'}
             className={mobileTab === 'chapters' ? 'is-active' : ''} onClick={() => setMobileTab('chapters')}>
-            <ListMusic size={14} aria-hidden="true" /> 章节 ({episode.chapters.length})
+            <ListMusic size={14} aria-hidden="true" /> 章节与回响
           </button>
           <button type="button" role="tab" aria-selected={mobileTab === 'episodes'}
             className={mobileTab === 'episodes' ? 'is-active' : ''} onClick={() => setMobileTab('episodes')}>
@@ -452,58 +520,118 @@ export function LyricsPlayer({
         )}
 
         <div className={`lp-body${showSidebar ? '' : ' is-wide'}`}>
-          {/* Left column: episode context, sub-topic stars, chapters */}
+          {/* Left column: episode hero, stars, body mentions, chapters, cross-episode echoes */}
           <aside className={`lp-aside${mobileTab === 'chapters' ? ' is-mobile-shown' : ''}`}>
-            <div className="lp-aside-hero">
-              <p className="lp-aside-meta">
-                {episodeLabel(episode)} · {dayLabel(episode.publishedAt)} · {Math.round(episode.durationSec / 60)} 分钟
-              </p>
-              <h2 className="lp-aside-title">{shortTitle(episode)}</h2>
-              {episode.officialTopic && <p className="lp-aside-topic">本期主题 · {episode.officialTopic}</p>}
-              {stars.length > 0 && (
-                <div className="lp-aside-stars">
-                  {stars.map(id => {
-                    const concept = entities.get(id)
-                    if (!concept) return null
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        style={{ '--tint': colorOf(concept.topic) } as CSSProperties}
-                        onClick={() => { close(); onStar(id) }}
-                      >
-                        <span aria-hidden="true" />{concept.name}
-                      </button>
-                    )
-                  })}
+            <div className="lp-aside-scroll">
+              <div className="lp-aside-hero">
+                <p className="lp-aside-meta">
+                  {episodeLabel(episode)} · {dayLabel(episode.publishedAt)} · {Math.round(episode.durationSec / 60)} 分钟
+                </p>
+                <h2 className="lp-aside-title">{shortTitle(episode)}</h2>
+                {episode.officialTopic && <p className="lp-aside-topic">本期主题 · {episode.officialTopic}</p>}
+                {stars.length > 0 && (
+                  <div className="lp-aside-stars">
+                    {stars.map(id => {
+                      const concept = entities.get(id)
+                      if (!concept) return null
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          style={{ '--tint': colorOf(concept.topic) } as CSSProperties}
+                          onClick={() => { close(); onStar(id) }}
+                        >
+                          <span aria-hidden="true" />{concept.name}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {bodyMentions.length > 0 && (
+                  <div className="lp-body-mentions">
+                    <p className="lp-section-label">正片中还聊到 · 点选直达</p>
+                    <div className="lp-aside-stars">
+                      {bodyMentions.slice(0, 8).map(item => {
+                        const ent = entities.get(item.entityId)
+                        if (!ent) return null
+                        return (
+                          <button
+                            key={item.entityId}
+                            type="button"
+                            className="lp-mention-chip"
+                            style={{ '--tint': colorOf(ent.topic ?? ent.topicIds[0]) } as CSSProperties}
+                            onClick={() => {
+                              jumpToTime(item.startSec)
+                              setMobileTab('lyrics')
+                            }}
+                            title={`在 ${timeLabel(item.startSec)} 提到 ${ent.name}（共 ${item.count} 处）`}
+                          >
+                            <span aria-hidden="true" />{ent.name}
+                            <small>{timeLabel(item.startSec)}</small>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {episode.chapters.length > 0 && (
+                <div className="lp-chapters" aria-label="章节列表">
+                  <p className="lp-section-label">章节 · {episode.chapters.length}</p>
+                  <div className="lp-chapter-list">
+                    {episode.chapters.map((chapter, idx) => {
+                      const active = idx === activeChapterIndex && isThisEpisodePlaying
+                      return (
+                        <button
+                          key={`${chapter.startSec}-${idx}`}
+                          type="button"
+                          className={`lp-chapter${active ? ' is-active' : ''}`}
+                          onClick={() => {
+                            jumpToTime(chapter.startSec, chapter.title)
+                            setMobileTab('lyrics')
+                          }}
+                        >
+                          <span className="lp-chapter-time">{timeLabel(chapter.startSec)}</span>
+                          <span className="lp-chapter-title">{chapter.title}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {echoes.length > 0 && (
+                <div className="lp-echoes" aria-label="跨期回响">
+                  <p className="lp-section-label"><Sparkles size={12} aria-hidden="true" /> 跨期回响 · 隔空的对话</p>
+                  <div className="lp-echo-list">
+                    {echoes.map((echo, idx) => {
+                      const target = episodesById.get(echo.targetEpisodeId)
+                      if (!target) return null
+                      return (
+                        <button
+                          key={`${echo.targetEpisodeId}-${idx}`}
+                          type="button"
+                          className="lp-echo-card"
+                          onClick={() => {
+                            onSelectEpisode(target)
+                            onPlayAt(target, echo.toSec, shortTitle(target))
+                            setMobileTab('lyrics')
+                          }}
+                        >
+                          <span className="lp-echo-meta">
+                            {episodeLabel(target)} · {timeLabel(echo.toSec)} · {echo.terms.join(' / ')}
+                          </span>
+                          <span className="lp-echo-quote">“{echo.quote}”</span>
+                          <span className="lp-echo-ep">{shortTitle(target)}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
               )}
             </div>
-
-            {episode.chapters.length > 0 && (
-              <div className="lp-chapters" aria-label="章节列表">
-                <p className="lp-section-label">章节 · {episode.chapters.length}</p>
-                <div className="lp-chapter-list">
-                  {episode.chapters.map((chapter, idx) => {
-                    const active = idx === activeChapterIndex && isThisEpisodePlaying
-                    return (
-                      <button
-                        key={`${chapter.startSec}-${idx}`}
-                        type="button"
-                        className={`lp-chapter${active ? ' is-active' : ''}`}
-                        onClick={() => {
-                          jumpToTime(chapter.startSec, chapter.title)
-                          setMobileTab('lyrics')
-                        }}
-                      >
-                        <span className="lp-chapter-time">{timeLabel(chapter.startSec)}</span>
-                        <span className="lp-chapter-title">{chapter.title}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
 
             <div className="lp-aside-foot">
               <a href={episode.xiaoyuzhouUrl} target="_blank" rel="noreferrer">
@@ -547,67 +675,57 @@ export function LyricsPlayer({
             </section>
           )}
 
-          {/* Main stage: synced lyrics-style transcript */}
+          {/* Main stage: synced full-episode lyrics */}
           <section
             className={`lp-stage${mobileTab === 'lyrics' ? ' is-mobile-shown' : ''}`}
             aria-label="同步逐字稿"
           >
-            {currentChapter && (
-              <div className="lp-now-chapter">
-                <span className="lp-now-dot" aria-hidden="true" />
-                <span>{timeLabel(currentChapter.startSec)} · {currentChapter.title}</span>
-              </div>
-            )}
+            <div className="lp-now-chapter">
+              <span className="lp-now-dot" aria-hidden="true" />
+              {clipMode ? (
+                <span className="lp-clip-hint">
+                  摘录模式：点选起止两句，生成金句图或星空原声视频
+                </span>
+              ) : (
+                <span>
+                  {currentChapter ? `${timeLabel(currentChapter.startSec)} · ${currentChapter.title}` : shortTitle(episode)}
+                  {activeRibbonTopic && <em className="lp-now-topic"> · {activeRibbonTopic.title}</em>}
+                </span>
+              )}
+            </div>
 
             <div className="lp-lyrics-scroll" ref={scroller} onScroll={onLyricsScroll}>
               <div className="lp-lyrics-inner">
-                {canLoadPrev && (
-                  <button
-                    type="button"
-                    className="lp-page-btn"
-                    disabled={loadingPage}
-                    onClick={() => void loadPage({ page: minLoadedIndex - 1 }, false)}
-                  >
-                    {loadingPage ? '正在载入…' : `载入更早的一段（第 ${minLoadedIndex} / ${totalPages} 段）`}
-                  </button>
-                )}
-
-                {loadingPage && !cues.length && (
+                {loading && !cues.length && (
                   <div className="lp-state" role="status">
                     <span className="lp-spinner" aria-hidden="true" />
-                    <p>正在打开这一期的逐字稿…</p>
+                    <p>正在载入全集逐字稿（仅首次加载一次）…</p>
                   </div>
                 )}
 
                 {error && !cues.length && (
                   <div className="lp-state" role="status">
                     <p>{error}</p>
-                    <button type="button" className="lp-retry" onClick={() => void loadPage({ at: displayPosition }, false)}>
-                      重试
-                    </button>
+                    <button type="button" className="lp-retry" onClick={ensureBundle}>重试</button>
+                  </div>
+                )}
+
+                {!loading && !error && bundle && !cues.length && (
+                  <div className="lp-state" role="status">
+                    <p>这一期暂时还没有收录逐字稿</p>
                   </div>
                 )}
 
                 {visibleCues.map((cue, index) => {
                   const prevCue: LyricCue | undefined = visibleCues[index - 1]
-                  const gapPage = prevCue && cue.pageIndex > prevCue.pageIndex + 1 ? prevCue.pageIndex + 1 : null
                   const chaptersHere = normalizedQuery ? undefined : chapterBeforeCue.get(cue.id)
                   const isActive = cue.id === activeCueId
                   const isPast = activeCueIndex >= 0 && isThisEpisodePlaying && cue.endSec < displayPosition
                   const showSpeakerBadge = Boolean(cue.speaker && cue.speaker !== prevCue?.speaker)
+                  const isSelected = Boolean(clipRange && cue.index >= clipRange[0] && cue.index <= clipRange[1])
 
                   return (
                     <div key={cue.id} className={`lp-cue-wrap${cue.paragraphStart && index > 0 ? ' is-para' : ''}`}>
-                      {gapPage !== null && (
-                        <button
-                          type="button"
-                          className="lp-page-btn"
-                          disabled={loadingPage}
-                          onClick={() => void loadPage({ page: gapPage }, false)}
-                        >
-                          载入中间未展开的段落（第 {gapPage + 1} / {totalPages} 段）
-                        </button>
-                      )}
                       {chaptersHere?.map(ch => (
                         <button
                           key={`ch-${ch.startSec}`}
@@ -626,9 +744,10 @@ export function LyricsPlayer({
                           else lineRefs.current.delete(cue.id)
                         }}
                         type="button"
-                        className={`lp-line${isActive ? ' is-active' : isPast ? ' is-past' : ''}`}
+                        className={`lp-line${isActive ? ' is-active' : isPast ? ' is-past' : ''}${isSelected ? ' is-selected' : ''}${clipMode ? ' is-clip-mode' : ''}`}
                         aria-current={isActive ? 'true' : undefined}
-                        onClick={() => jumpToTime(cue.startSec)}
+                        aria-pressed={clipMode ? isSelected : undefined}
+                        onClick={() => handleLineClick(cue)}
                       >
                         <span className="lp-line-time">{timeLabel(cue.startSec)}</span>
                         <span className="lp-line-text">{renderHighlighted(cue.text)}</span>
@@ -639,37 +758,19 @@ export function LyricsPlayer({
 
                 {normalizedQuery && !visibleCues.length && cues.length > 0 && (
                   <div className="lp-state">
-                    <p>已载入的段落里没有找到「{lyricQuery}」</p>
-                    {canLoadNext && (
-                      <button type="button" className="lp-retry" onClick={() => void loadPage({ page: maxLoadedIndex + 1 }, false)}>
-                        载入下一段继续找
-                      </button>
-                    )}
+                    <p>本集文稿里没有找到「{lyricQuery}」</p>
                   </div>
                 )}
 
-                {canLoadNext && (
-                  <button
-                    type="button"
-                    className="lp-page-btn"
-                    disabled={loadingPage}
-                    onClick={() => void loadPage({ page: maxLoadedIndex + 1 }, false)}
-                  >
-                    {loadingPage ? '正在载入…' : `继续阅读下一段（已载入 ${loadedPages.length} / ${totalPages} 段）`}
-                  </button>
-                )}
-
-                {error && cues.length > 0 && <p className="lp-inline-error" role="status">{error}</p>}
-
                 {cues.length > 0 && (
                   <p className="lp-footnote">
-                    逐字稿由语音识别自动生成，点击任意一句可从那一刻起播。
+                    共 {cues.length} 句 · 逐字稿由语音识别生成，点击任意一句从那一刻起播，点顶部「摘录分享」可做金句图或原声视频。
                   </p>
                 )}
               </div>
             </div>
 
-            {!following && activeCueId && mobileTab === 'lyrics' && !normalizedQuery && (
+            {!following && activeCueId && mobileTab === 'lyrics' && !normalizedQuery && !clipMode && (
               <button
                 type="button"
                 className="lp-sync-pill"
@@ -681,15 +782,69 @@ export function LyricsPlayer({
                 <Compass size={14} aria-hidden="true" /> 回到正在讲的这句
               </button>
             )}
+
+            {clipMode && (
+              <div className="lp-clip-bar" role="region" aria-label="摘录操作">
+                <div className="lp-clip-info">
+                  {selectedCues.length > 0 ? (
+                    <>
+                      <strong>已选 {selectedCues.length} 句 · 约 {selectedDuration} 秒</strong>
+                      <span>{timeLabel(selectedCues[0].startSec)} – {timeLabel(selectedCues[selectedCues.length - 1].endSec)}</span>
+                    </>
+                  ) : (
+                    <strong>点选任意句子开始摘录</strong>
+                  )}
+                </div>
+                <div className="lp-clip-actions">
+                  {clipRange && (
+                    <>
+                      <button
+                        type="button"
+                        className="lp-clip-nudge"
+                        disabled={clipRange[1] >= cues.length - 1}
+                        onClick={() => setClipRange([clipRange[0], Math.min(cues.length - 1, clipRange[1] + 1)])}
+                        title="多选后面一句"
+                      >
+                        +1 句
+                      </button>
+                      <button
+                        type="button"
+                        className="lp-clip-btn"
+                        onClick={event => triggerQuoteCard(event.currentTarget)}
+                      >
+                        <ImageIcon size={14} aria-hidden="true" /> 金句卡片
+                      </button>
+                      <button
+                        type="button"
+                        className="lp-clip-btn lp-clip-btn--primary"
+                        onClick={() => setVideoOpen(true)}
+                      >
+                        <Film size={14} aria-hidden="true" /> 导出视频
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </section>
         </div>
 
-        {/* Bottom full transport dock */}
+        {/* Bottom transport dock with minute-by-minute nebula topic ribbon */}
         <footer className="lp-dock">
           <div className="lp-scrubber-row">
             <span className="lp-time">{timeLabel(displayPosition)}</span>
             <div className="lp-scrubber">
               <div className="lp-scrubber-track" aria-hidden="true">
+                {ribbon.length > 0 && (
+                  <div className="lp-scrubber-ribbon">
+                    {ribbon.map((tid, idx) => (
+                      <span
+                        key={idx}
+                        style={{ background: tid ? topicById.get(tid)?.color ?? 'transparent' : 'transparent' }}
+                      />
+                    ))}
+                  </div>
+                )}
                 <div
                   className="lp-scrubber-fill"
                   style={{ width: `${Math.min(100, (displayPosition / totalDuration) * 100)}%` }}
@@ -797,13 +952,25 @@ export function LyricsPlayer({
             <span className="lp-dock-status" aria-live="polite">
               {isThisEpisodePlaying && player.error
                 ? player.error
-                : totalPages > 0
-                  ? `文稿 ${loadedPages.length}/${totalPages} 段`
-                  : ''}
+                : activeRibbonTopic
+                  ? activeRibbonTopic.title
+                  : cues.length > 0
+                    ? `${cues.length} 句`
+                    : ''}
             </span>
           </div>
         </footer>
       </div>
+
+      {videoOpen && selectedCues.length > 0 && (
+        <QuoteVideoDialog
+          episode={episode}
+          cues={selectedCues}
+          tint={activeTint}
+          chapterTitle={selectedChapterTitle}
+          onClose={() => setVideoOpen(false)}
+        />
+      )}
     </dialog>
   )
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Download, Link2, Share2, X } from 'lucide-react'
 import { track } from './analytics'
-import { type Episode, type Moment } from './domain'
+import { episodeLabel, timeLabel, type Episode, type Moment } from './domain'
 import { useDialog, useDialogExit } from './dialog'
 import { renderShareCard, type ShareSubject } from './shareCard'
 import { useSheetDrag } from './sheet'
@@ -33,8 +33,18 @@ export function ShareDialog({ subject, path, episodes, moments, onClose }: Props
   const tray = useRef<HTMLDivElement>(null)
   const { leaving, close } = useDialogExit(onClose)
   const url = new URL(path, window.location.origin).href
-  const title = subject.kind === 'entity' ? subject.entity.name : subject.kind === 'episode' ? subject.episode.title : '贝儿说 · 次要人生主题星图'
-  const name = subject.kind === 'site' ? '贝儿说-次要人生主题星图.png' : `贝儿说-${title.replace(/[\\/:*?"<>|]/g, ' ')}.png`
+  const title = subject.kind === 'entity'
+    ? subject.entity.name
+    : subject.kind === 'episode'
+      ? subject.episode.title
+      : subject.kind === 'quote'
+        ? `${episodeLabel(subject.episode)} 金句`
+        : '贝儿说 · 次要人生主题星图'
+  const name = subject.kind === 'site'
+    ? '贝儿说-次要人生主题星图.png'
+    : subject.kind === 'quote'
+      ? `贝儿说-${episodeLabel(subject.episode)}-${timeLabel(subject.startSec).replace(/:/g, '-')}.png`
+      : `贝儿说-${title.replace(/[\\/:*?"<>|]/g, ' ')}.png`
   const file = blob ? new File([blob], name, { type: 'image/png' }) : null
   const canShareFile = Boolean(file && navigator.canShare?.({ files: [file] }))
   // On iOS, 保存图片 opens the share sheet with the image alone, so 存储图像 sits at the top and the card lands in Photos.
